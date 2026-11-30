@@ -140,6 +140,85 @@ class RepeatCustomerResponse(BaseModel):
         return f"{value:.2f}"
 
 
+class PaymentMethodRow(BaseModel):
+    """One `payment_type` in the payment-method breakdown."""
+
+    payment_type: str = Field(
+        examples=["credit_card"], description="`order_payments.payment_type`."
+    )
+    payment_records: int = Field(
+        examples=[76795], description="Rows in `order_payments` with this type."
+    )
+    orders_using_method: int = Field(
+        examples=[76505],
+        description="Distinct `order_id`s with at least one record of this type.",
+    )
+    total_payment_value: Decimal = Field(
+        examples=["12542084.19"], description="`SUM(payment_value)` for this type."
+    )
+    payment_value_percent: Decimal = Field(
+        examples=["78.34"],
+        description="Share of `total_payment_value`, two decimal places.",
+    )
+    average_installments: Decimal = Field(
+        examples=["3.51"],
+        description="Mean `payment_installments` for this type, two decimal places.",
+    )
+
+    @field_serializer(
+        "total_payment_value",
+        "payment_value_percent",
+        "average_installments",
+    )
+    def _serialise_decimals(self, value: Decimal) -> str:
+        return f"{value:.2f}"
+
+
+class PaymentMethodsResponse(BaseModel):
+    """Payment-method usage and recorded value.
+
+    This analyses rows in `order_payments`, **not merchandise revenue**:
+    `payment_value` is what the customer tendered, and one order may have
+    several payment rows and several payment types, so the per-method rows do
+    not partition orders. No order-status filter is applied.
+
+    Empty database behaviour: `total_payment_records: 0`,
+    `total_payment_value: "0.00"` and an empty `methods` list.
+    """
+
+    total_payment_records: int = Field(
+        examples=[103886], description="Total rows in `order_payments`."
+    )
+    total_payment_value: Decimal = Field(
+        examples=["16008872.12"],
+        description="`SUM(order_payments.payment_value)` across all records.",
+    )
+    methods: List[PaymentMethodRow]
+    definition: str = Field(
+        default=(
+            "Rows in order_payments grouped by payment_type: payment records, not "
+            "merchandise revenue (order_items.price). A single order may have "
+            "multiple payment records and multiple payment types. No order-status "
+            "filter is applied."
+        ),
+        examples=[
+            "Rows in order_payments grouped by payment_type: payment records, not "
+            "merchandise revenue (order_items.price). A single order may have "
+            "multiple payment records and multiple payment types. No order-status "
+            "filter is applied."
+        ],
+    )
+    status_filter: str = Field(
+        default="none",
+        examples=["none"],
+        description="`none` means every order status is counted.",
+    )
+
+    @field_serializer("total_payment_value")
+    def _serialise_total(self, value: Decimal) -> str:
+        return f"{value:.2f}"
+
+
 class ReviewScoreRow(BaseModel):
     """One bucket of the review-score distribution."""
 

@@ -11,6 +11,7 @@ from app.models import (
     Customer,
     Order,
     OrderItem,
+    OrderPayment,
     OrderReview,
     Product,
     Seller,
@@ -50,6 +51,52 @@ def seed_revenue_rows(
                 seller_id=SELLER_ID,
                 price=Decimal(price),
                 freight_value=Decimal("0.00"),
+            )
+        )
+
+    session.commit()
+
+
+def seed_payment_rows(
+    session: Session,
+    rows: Sequence[Tuple[str, str, int, str]],
+) -> None:
+    """Insert payment rows; `rows` is `(order_key, payment_type, installments, value)`.
+
+    `order_key` is a test-local label, not an order id: rows sharing a key land on
+    the same order with ascending `payment_sequential`, so a test can express
+    "this order was paid with a credit card and a voucher" without hand-writing
+    ids. `value` is a string so the amount is built as an exact `Decimal`.
+    """
+    order_ids = {}
+    sequences = {}
+
+    for order_key, payment_type, installments, value in rows:
+        if order_key not in order_ids:
+            index = len(order_ids) + 1
+            customer_id = f"p{index:031d}"
+            order_id = f"q{index:031d}"
+            session.add(
+                Customer(customer_id=customer_id, customer_unique_id=customer_id)
+            )
+            session.add(
+                Order(
+                    order_id=order_id,
+                    customer_id=customer_id,
+                    order_status="delivered",
+                )
+            )
+            order_ids[order_key] = order_id
+            sequences[order_key] = 0
+
+        sequences[order_key] += 1
+        session.add(
+            OrderPayment(
+                order_id=order_ids[order_key],
+                payment_sequential=sequences[order_key],
+                payment_type=payment_type,
+                payment_installments=installments,
+                payment_value=Decimal(value),
             )
         )
 

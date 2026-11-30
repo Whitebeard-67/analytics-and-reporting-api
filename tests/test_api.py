@@ -18,6 +18,7 @@ from tests.factories import (
     seed_category_rows,
     seed_customer_orders,
     seed_monthly_rows,
+    seed_payment_rows,
     seed_review_rows,
     seed_revenue_rows,
 )
@@ -314,6 +315,126 @@ def test_total_revenue_matches_sum_of_categories(
         "30.75"
     )
     assert sum(row["order_items_counted"] for row in categories) == 3
+
+
+def test_payment_methods_endpoint_returns_documented_payload(
+    client: TestClient, session: Session
+) -> None:
+    seed_payment_rows(
+        session,
+        [
+            ("o1", "credit_card", 2, "100.00"),
+            ("o2", "boleto", 1, "50.00"),
+            ("o2", "voucher", 1, "10.00"),
+        ],
+    )
+
+    response = client.get("/api/v1/analytics/payments/methods")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "total_payment_records": 3,
+        "total_payment_value": "160.00",
+        "methods": [
+            {
+                "payment_type": "boleto",
+                "payment_records": 1,
+                "orders_using_method": 1,
+                "total_payment_value": "50.00",
+                "payment_value_percent": "31.25",
+                "average_installments": "1.00",
+            },
+            {
+                "payment_type": "credit_card",
+                "payment_records": 1,
+                "orders_using_method": 1,
+                "total_payment_value": "100.00",
+                "payment_value_percent": "62.50",
+                "average_installments": "2.00",
+            },
+            {
+                "payment_type": "voucher",
+                "payment_records": 1,
+                "orders_using_method": 1,
+                "total_payment_value": "10.00",
+                "payment_value_percent": "6.25",
+                "average_installments": "1.00",
+            },
+        ],
+        "definition": (
+            "Rows in order_payments grouped by payment_type: payment records, not "
+            "merchandise revenue (order_items.price). A single order may have "
+            "multiple payment records and multiple payment types. No order-status "
+            "filter is applied."
+        ),
+        "status_filter": "none",
+    }
+
+
+def test_payment_methods_endpoint_on_empty_dataset(client: TestClient) -> None:
+    response = client.get("/api/v1/analytics/payments/methods")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "total_payment_records": 0,
+        "total_payment_value": "0.00",
+        "methods": [],
+        "definition": (
+            "Rows in order_payments grouped by payment_type: payment records, not "
+            "merchandise revenue (order_items.price). A single order may have "
+            "multiple payment records and multiple payment types. No order-status "
+            "filter is applied."
+        ),
+        "status_filter": "none",
+    }
+
+
+def test_payment_methods_endpoint_sorting_is_deterministic(
+    client: TestClient, session: Session
+) -> None:
+    seed_payment_rows(
+        session,
+        [
+            ("o1", "credit_card", 1, "1.00"),
+            ("o2", "boleto", 1, "1.00"),
+            ("o3", "boleto", 1, "1.00"),
+        ],
+    )
+
+    body = client.get("/api/v1/analytics/payments/methods").json()
+
+    assert [row["payment_type"] for row in body["methods"]] == [
+        "boleto",
+        "credit_card",
+    ]
+    assert body["methods"][0]["payment_records"] == 2
+
+
+def test_payment_methods_endpoint_preserves_existing_endpoints(
+    client: TestClient, session: Session
+) -> None:
+    seed_payment_rows(
+        session,
+        [("o1", "credit_card", 1, "100.00"), ("o1", "voucher", 1, "5.00")],
+    )
+
+    payments = client.get("/api/v1/analytics/payments/methods").json()
+
+    assert client.get("/api/v1/analytics/revenue").json()["total_revenue"] == (
+        "0.00"
+    )
+    assert client.get("/api/v1/analytics/revenue/delivered").json()[
+        "total_revenue"
+    ] == "0.00"
+    assert client.get("/api/v1/analytics/revenue/categories").json()["categories"] == []
+    assert client.get("/api/v1/analytics/revenue/monthly").json()["months"] == []
+    assert client.get("/api/v1/analytics/customers/repeat").json()[
+        "repeat_customers"
+    ] == 0
+    assert client.get("/api/v1/analytics/reviews/distribution").json()[
+        "total_reviews"
+    ] == 0
+    assert payments["total_payment_value"] == "105.00"
 
 
 def test_review_distribution_endpoint_returns_documented_payload(

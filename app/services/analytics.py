@@ -17,6 +17,7 @@ from ..repositories import analytics as analytics_queries
 from ..repositories.analytics import (
     CategoryRevenue,
     MonthlyRevenue,
+    PaymentMethodsSummary,
     RepeatCustomerSummary,
     ReviewDistribution,
     RevenueTotals,
@@ -39,6 +40,14 @@ class AnalyticsService:
         silently changing meaning later.
         """
         return analytics_queries.delivered_revenue(self._session)
+
+    def payment_methods(self) -> PaymentMethodsSummary:
+        """Payment-method usage and value from `order_payments` rows.
+
+        Not merchandise revenue: one order can have several payment rows and
+        several methods, and no order-status filter is applied.
+        """
+        return analytics_queries.payment_methods(self._session)
 
     def review_distribution(self) -> ReviewDistribution:
         """Satisfaction: distribution of `order_reviews` rows across scores 1-5.

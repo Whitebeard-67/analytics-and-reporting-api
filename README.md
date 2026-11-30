@@ -423,6 +423,75 @@ What this includes and excludes:
   "0.00"`, and five rows with zero counts and `"0.00"` — not `null`, not a
   division-by-zero error.
 
+### `GET /api/v1/analytics/payments/methods`
+
+**Definition:** payment-method usage and recorded value across rows in
+`order_payments` — payment records, **not merchandise revenue**. A single order
+may have multiple payment records and multiple payment types. No order-status
+filter is applied.
+
+```json
+{
+  "total_payment_records": 103886,
+  "total_payment_value": "16008872.12",
+  "methods": [
+    {"payment_type": "credit_card", "payment_records": 76795, "orders_using_method": 76505,
+     "total_payment_value": "12542084.19", "payment_value_percent": "78.34", "average_installments": "3.51"},
+    {"payment_type": "boleto", "payment_records": 19784, "orders_using_method": 19784,
+     "total_payment_value": "2869361.27", "payment_value_percent": "17.92", "average_installments": "1.00"},
+    {"payment_type": "voucher", "payment_records": 5775, "orders_using_method": 3866,
+     "total_payment_value": "379436.87", "payment_value_percent": "2.37", "average_installments": "1.00"},
+    {"payment_type": "debit_card", "payment_records": 1529, "orders_using_method": 1528,
+     "total_payment_value": "217989.79", "payment_value_percent": "1.36", "average_installments": "1.00"},
+    {"payment_type": "not_defined", "payment_records": 3, "orders_using_method": 3,
+     "total_payment_value": "0.00", "payment_value_percent": "0.00", "average_installments": "1.00"}
+  ],
+  "definition": "Rows in order_payments grouped by payment_type: payment records, not merchandise revenue (order_items.price). A single order may have multiple payment records and multiple payment types. No order-status filter is applied.",
+  "status_filter": "none"
+}
+```
+
+SQL cross-check:
+
+```sql
+SELECT payment_type, COUNT(*) AS payment_records,
+       COUNT(DISTINCT order_id) AS orders_using_method,
+       SUM(payment_value) AS total_payment_value,
+       ROUND(SUM(payment_value) / (SELECT SUM(payment_value) FROM order_payments) * 100, 2)
+           AS payment_value_percent,
+       ROUND(AVG(payment_installments), 2) AS average_installments
+FROM order_payments
+GROUP BY payment_type
+ORDER BY payment_records DESC, payment_type ASC;
+```
+
+Reconciliation on the loaded dataset: the five method values sum to
+`16008872.12`, exactly `total_payment_value`, and the record counts sum to
+`103886`, exactly `total_payment_records`. The percentages sum to `99.99`
+because each is independently rounded to two places, not because value is
+missing. Note `credit_card` has `76795` records but `76505` orders: an order can
+carry several credit-card rows.
+
+What this includes and excludes:
+
+* **Payment records, not revenue.** `payment_value` is what the customer
+tendered, including vouchers. It is *not* `SUM(order_items.price)` and does not
+reconcile with `/revenue`; an order paid by voucher plus card appears under both
+methods.
+* **No `orders` join, no status filter.** A payment row exists independently of
+how the order ended, and joining orders would change the meaning of
+`total_payment_records`.
+* **Distinct orders per method.** `orders_using_method` is
+  `COUNT(DISTINCT order_id)`, so split payments on one order count once for that
+  method while `payment_records` still counts both rows.
+* **`Decimal`, two decimals, half-up.** Money, percentages and average
+  installments never pass through a float; averages are computed from `SUM` and
+  `COUNT` in Python, because SQLite returns a float for `AVG`.
+* **Deterministic sort:** `payment_records` descending, then `payment_type`
+  ascending. Ties are common on small datasets, so the name break makes the
+  output stable.
+* **Empty database is defined:** zero totals and an empty `methods` list.
+
 ## 6. Verification
 
 ```bash
@@ -438,6 +507,7 @@ curl -s "http://127.0.0.1:8000/api/v1/analytics/revenue/monthly?start_date=2018-
 curl -s "http://127.0.0.1:8000/api/v1/analytics/revenue/categories?limit=100"
 curl -s http://127.0.0.1:8000/api/v1/analytics/customers/repeat
 curl -s http://127.0.0.1:8000/api/v1/analytics/reviews/distribution
+curl -s http://127.0.0.1:8000/api/v1/analytics/payments/methods
 ```
 
 Cross-check the category breakdown in SQL (the query shown above); summing its
@@ -478,6 +548,7 @@ app/
   api/routes/analytics.py   GET /api/v1/analytics/revenue[/delivered|/monthly|/categories]
   api/routes/customers.py   GET /api/v1/analytics/customers/repeat
   api/routes/reviews.py     GET /api/v1/analytics/reviews/distribution
+  api/routes/payments.py    GET /api/v1/analytics/payments/methods
   errors.py                 outage vs. bug classification for SQLAlchemy errors
   main.py                   FastAPI app
 ingestion/                  CSV -> MySQL loader (unchanged by the API work)

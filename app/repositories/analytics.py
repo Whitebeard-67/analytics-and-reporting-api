@@ -19,6 +19,7 @@ from ..models import (
     Customer,
     Order,
     OrderItem,
+    OrderPayment,
     OrderReview,
     Product,
 )
@@ -54,6 +55,23 @@ class MonthlyRevenue:
     month: str  # `YYYY-MM`
     total: Decimal
     item_count: int
+
+
+@dataclass(frozen=True)
+class PaymentMethodBreakdown:
+    payment_type: str
+    payment_records: int
+    orders_using_method: int
+    total_payment_value: Decimal
+    payment_value_percent: Decimal
+    average_installments: Decimal
+
+
+@dataclass(frozen=True)
+class PaymentMethodsSummary:
+    total_payment_records: int
+    total_payment_value: Decimal
+    methods: List[PaymentMethodBreakdown]
 
 
 @dataclass(frozen=True)
@@ -164,6 +182,100 @@ def delivered_revenue(session: Session) -> RevenueTotals:
     )
     total, item_count = session.execute(statement).one()
     return RevenueTotals(total=Decimal(str(total)), item_count=int(item_count))
+
+
+def payment_methods(session: Session) -> PaymentMethodsSummary:
+    """Payment-method usage and value across every row in `order_payments`.
+
+    This is a payments metric, not a revenue metric. `payment_value` is the money
+    the customer actually tendered, including vouchers — it is **not**
+    `SUM(order_items.price)` and must never be reconciled against `/revenue`.
+    `/revenue` counts merchandise once per item; this counts each payment record,
+    so an order paid with a voucher plus a credit card appears in both methods.
+
+    Two queries on purpose:
+
+    * one aggregate over the whole table for the totals, so
+      `total_payment_value` cannot double-count rows that belong to two methods;
+    * one grouped query for the per-method rows.
+
+    `orders` is deliberately **not** joined and no status filter is applied: a
+    payment row exists independently of how the order ended, and joining orders
+    would change what "total payment records" means.
+
+    `orders_using_method` counts **distinct** `order_id`s, because one order can
+    have several payment rows of the same type (split payments) and the useful
+    question is how many orders used the method, not how many rows did.
+
+    `AVG(payment_installments)` is computed from `SUM`/`COUNT` in Python rather
+    than SQL: SQLite returns a float for `AVG`, and this endpoint promises
+    `Decimal` end to end. Percentages use `Decimal` too and are quantised
+    half-up, so both engines produce identical strings.
+
+    Sorting is `payment_records DESC, payment_type ASC`. The name tie-break
+    matters because `boleto` and `credit_card` can both have one record in a
+    small dataset; without it the row order would depend on the scan.
+    """
+    totals_statement = select(
+        func.count(),
+        func.coalesce(func.sum(OrderPayment.payment_value), 0),
+    )
+    total_records, total_value = session.execute(totals_statement).one()
+    total_records = int(total_records)
+    total_value = Decimal(str(total_value)).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
+
+    records = func.count()
+    statement = (
+        select(
+            OrderPayment.payment_type,
+            records.label("payment_records"),
+            func.count(func.distinct(OrderPayment.order_id)).label(
+                "orders_using_method"
+            ),
+            func.coalesce(func.sum(OrderPayment.payment_value), 0).label(
+                "total_payment_value"
+            ),
+            func.coalesce(func.sum(OrderPayment.payment_installments), 0).label(
+                "installments_total"
+            ),
+        )
+        .group_by(OrderPayment.payment_type)
+        .order_by(records.desc(), OrderPayment.payment_type.asc())
+    )
+
+    methods = []
+    for row in session.execute(statement).all():
+        payment_records = int(row.payment_records)
+        method_value = Decimal(str(row.total_payment_value)).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+        if total_value == 0:
+            percent = Decimal("0.00")
+        else:
+            percent = (method_value / total_value * Decimal(100)).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+        average_installments = (
+            Decimal(int(row.installments_total)) / Decimal(payment_records)
+        ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        methods.append(
+            PaymentMethodBreakdown(
+                payment_type=row.payment_type,
+                payment_records=payment_records,
+                orders_using_method=int(row.orders_using_method),
+                total_payment_value=method_value,
+                payment_value_percent=percent,
+                average_installments=average_installments,
+            )
+        )
+
+    return PaymentMethodsSummary(
+        total_payment_records=total_records,
+        total_payment_value=total_value,
+        methods=methods,
+    )
 
 
 def review_distribution(session: Session) -> ReviewDistribution:

@@ -14,6 +14,7 @@ from app.repositories.analytics import (
     UNCATEGORIZED_LABEL,
     delivered_revenue,
     monthly_revenue,
+    payment_methods,
     repeat_customer_summary,
     review_distribution,
     revenue_by_category,
@@ -23,6 +24,7 @@ from tests.factories import (
     seed_category_rows,
     seed_customer_orders,
     seed_monthly_rows,
+    seed_payment_rows,
     seed_revenue_rows,
     seed_review_rows,
 )
@@ -170,6 +172,151 @@ def test_monthly_revenue_date_filter_is_inclusive_start_exclusive_end(
     assert [row.month for row in rows] == ["2018-02"]
     assert rows[0].total == Decimal("5.00")
     assert rows[0].item_count == 2
+
+
+def test_payment_methods_groups_types_with_orders_and_values(
+    session: Session,
+) -> None:
+    seed_payment_rows(
+        session,
+        [
+            ("o1", "credit_card", 1, "100.00"),
+            ("o2", "credit_card", 1, "50.00"),
+            ("o3", "boleto", 1, "50.00"),
+        ],
+    )
+
+    summary = payment_methods(session)
+
+    assert summary.total_payment_records == 3
+    assert summary.total_payment_value == Decimal("200.00")
+    credit, boleto = summary.methods
+    assert credit.payment_type == "credit_card"
+    assert credit.payment_records == 2
+    assert credit.orders_using_method == 2
+    assert credit.total_payment_value == Decimal("150.00")
+    assert credit.payment_value_percent == Decimal("75.00")
+    assert credit.average_installments == Decimal("1.00")
+    assert boleto.payment_type == "boleto"
+    assert boleto.payment_records == 1
+    assert boleto.payment_value_percent == Decimal("25.00")
+
+
+def test_payment_methods_multiple_rows_for_one_order(session: Session) -> None:
+    """One order paid with two methods appears under both, once each."""
+    seed_payment_rows(
+        session,
+        [
+            ("o1", "credit_card", 1, "100.00"),
+            ("o1", "voucher", 1, "20.00"),
+        ],
+    )
+
+    summary = payment_methods(session)
+
+    assert summary.total_payment_records == 2
+    assert summary.total_payment_value == Decimal("120.00")
+    by_type = {method.payment_type: method for method in summary.methods}
+    assert by_type["credit_card"].orders_using_method == 1
+    assert by_type["voucher"].orders_using_method == 1
+    assert by_type["credit_card"].payment_value_percent == Decimal("83.33")
+    assert by_type["voucher"].payment_value_percent == Decimal("16.67")
+
+
+def test_payment_methods_counts_distinct_orders_per_method(session: Session) -> None:
+    """Two credit-card rows on one order are two records but one order."""
+    seed_payment_rows(
+        session,
+        [
+            ("o1", "credit_card", 1, "10.00"),
+            ("o1", "credit_card", 2, "20.00"),
+        ],
+    )
+
+    summary = payment_methods(session)
+
+    method = summary.methods[0]
+    assert method.payment_records == 2
+    assert method.orders_using_method == 1
+    assert method.total_payment_value == Decimal("30.00")
+    assert method.average_installments == Decimal("1.50")
+    assert method.payment_value_percent == Decimal("100.00")
+
+
+def test_payment_methods_round_percentages_and_averages(session: Session) -> None:
+    """200/300 is 66.666…%; mean installments 2.5 must print as 2.50."""
+    seed_payment_rows(
+        session,
+        [
+            ("o1", "credit_card", 2, "100.00"),
+            ("o2", "credit_card", 3, "100.00"),
+            ("o3", "boleto", 1, "100.00"),
+        ],
+    )
+
+    summary = payment_methods(session)
+
+    by_type = {method.payment_type: method for method in summary.methods}
+    assert by_type["credit_card"].payment_value_percent == Decimal("66.67")
+    assert by_type["boleto"].payment_value_percent == Decimal("33.33")
+    assert by_type["credit_card"].average_installments == Decimal("2.50")
+    assert by_type["boleto"].average_installments == Decimal("1.00")
+    assert summary.total_payment_value == Decimal("300.00")
+    assert all(
+        isinstance(getattr(method, field), Decimal)
+        for method in summary.methods
+        for field in (
+            "total_payment_value",
+            "payment_value_percent",
+            "average_installments",
+        )
+    )
+
+
+def test_payment_methods_sums_money_exactly(session: Session) -> None:
+    """0.10 + 0.20 is 0.30, not 0.30000000000000004."""
+    seed_payment_rows(
+        session,
+        [
+            ("o1", "credit_card", 1, "0.10"),
+            ("o2", "boleto", 1, "0.20"),
+        ],
+    )
+
+    summary = payment_methods(session)
+
+    assert summary.total_payment_value == Decimal("0.30")
+    by_type = {method.payment_type: method for method in summary.methods}
+    assert by_type["credit_card"].total_payment_value == Decimal("0.10")
+    assert by_type["boleto"].total_payment_value == Decimal("0.20")
+
+
+def test_payment_methods_sorts_by_records_then_name(session: Session) -> None:
+    seed_payment_rows(
+        session,
+        [
+            ("o1", "debit_card", 1, "1.00"),
+            ("o2", "debit_card", 1, "1.00"),
+            ("o3", "boleto", 1, "1.00"),
+            ("o4", "credit_card", 1, "1.00"),
+        ],
+    )
+
+    summary = payment_methods(session)
+
+    assert [method.payment_type for method in summary.methods] == [
+        "debit_card",
+        "boleto",
+        "credit_card",
+    ]
+
+
+def test_payment_methods_empty_dataset(session: Session) -> None:
+    summary = payment_methods(session)
+
+    assert summary.total_payment_records == 0
+    assert summary.total_payment_value == Decimal("0.00")
+    assert summary.methods == []
 
 
 def test_review_distribution_returns_all_five_buckets(session: Session) -> None:
