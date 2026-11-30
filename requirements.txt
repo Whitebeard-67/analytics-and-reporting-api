@@ -1,0 +1,12 @@
+# Runtime: ingestion + API
+PyMySQL>=1.2,<2
+python-dotenv>=1.0,<2
+
+# Application layer (read-only query API)
+fastapi>=0.110,<1
+uvicorn[standard]>=0.27,<1
+SQLAlchemy>=2.0,<3
+
+# Tests
+pytest>=7,<9
+httpx>=0.24,<1
