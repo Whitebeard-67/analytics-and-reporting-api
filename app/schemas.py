@@ -140,6 +140,73 @@ class RepeatCustomerResponse(BaseModel):
         return f"{value:.2f}"
 
 
+class TopProductRow(BaseModel):
+    """One ranked product in the top-sellers list."""
+
+    product_id: str = Field(examples=["aca2eb7d00ea1a7b8ebd4e68314663af"])
+    category_name: Optional[str] = Field(
+        default=None,
+        examples=["moveis_decoracao"],
+        description="Original Portuguese category, or `null`.",
+    )
+    category_name_english: Optional[str] = Field(
+        default=None,
+        examples=["furniture_decor"],
+        description="English translation, or `null` when untranslated/uncategorised.",
+    )
+    display_category: str = Field(
+        examples=["furniture_decor"],
+        description="English, else Portuguese, else `Uncategorized`.",
+    )
+    units_sold: int = Field(
+        examples=[527], description="`order_items` rows for this product."
+    )
+    total_revenue: Decimal = Field(
+        examples=["37608.90"], description="`SUM(order_items.price)`, freight excluded."
+    )
+    average_unit_price: Decimal = Field(
+        examples=["71.36"],
+        description="`total_revenue / units_sold`, two decimal places.",
+    )
+
+    @field_serializer("total_revenue", "average_unit_price")
+    def _serialise_money(self, value: Decimal) -> str:
+        return f"{value:.2f}"
+
+
+class TopProductsResponse(BaseModel):
+    """Best-selling products, ranked.
+
+    Each row in `order_items` is one sold item (`order_items` has no quantity
+    column), `freight_value` is excluded, and every order status is counted, so
+    `total_revenue` sums to the all-status `/revenue` figure. Products with an
+    untranslated category or no category stay visible.
+
+    Empty database behaviour: an empty `products` list.
+    """
+
+    products: List[TopProductRow]
+    definition: str = Field(
+        default=(
+            "Each order_items row is one sold item; freight is excluded and every "
+            "order status is counted, so revenue matches the all-status total. "
+            "Sorted by units_sold descending, then total_revenue descending, then "
+            "product_id ascending."
+        ),
+        examples=[
+            "Each order_items row is one sold item; freight is excluded and every "
+            "order status is counted, so revenue matches the all-status total. "
+            "Sorted by units_sold descending, then total_revenue descending, then "
+            "product_id ascending."
+        ],
+    )
+    status_filter: str = Field(
+        default="none",
+        examples=["none"],
+        description="`none` means every order status is counted.",
+    )
+
+
 class DeliverySummaryResponse(BaseModel):
     """Delivery performance, restricted to `order_status = 'delivered'`.
 

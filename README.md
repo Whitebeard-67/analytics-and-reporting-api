@@ -558,6 +558,80 @@ Timestamp rules:
 * **Empty database is defined:** zero counts and `"0.00"` for all three decimal
   fields.
 
+### `GET /api/v1/analytics/products/top`
+
+**Definition:** best-selling products. Each `order_items` row is one sold item,
+`freight_value` is excluded, and **every order status** is counted — `orders` is
+never joined, so `total_revenue` reconciles with the all-status `/revenue`
+total. Sorted by `units_sold` descending, then `total_revenue` descending, then
+`product_id` ascending.
+
+| Query param | Default | Range |
+|---|---|---|
+| `limit` | `20` | `1`–`100` (outside → `422`) |
+
+```json
+{
+  "products": [
+    {"product_id": "aca2eb7d00ea1a7b8ebd4e68314663af", "category_name": "moveis_decoracao",
+     "category_name_english": "furniture_decor", "display_category": "furniture_decor",
+     "units_sold": 527, "total_revenue": "37608.90", "average_unit_price": "71.36"},
+    {"product_id": "99a4788cb24856965c36a24e339b6058", "category_name": "cama_mesa_banho",
+     "category_name_english": "bed_bath_table", "display_category": "bed_bath_table",
+     "units_sold": 488, "total_revenue": "43025.56", "average_unit_price": "88.17"},
+    {"product_id": "422879e10f46682990de24d770e7f83d", "category_name": "ferramentas_jardim",
+     "category_name_english": "garden_tools", "display_category": "garden_tools",
+     "units_sold": 484, "total_revenue": "26577.22", "average_unit_price": "54.91"}
+  ],
+  "definition": "Each order_items row is one sold item; freight is excluded and every order status is counted, so revenue matches the all-status total. Sorted by units_sold descending, then total_revenue descending, then product_id ascending.",
+  "status_filter": "none"
+}
+```
+
+SQL cross-check:
+
+```sql
+SELECT i.product_id, p.product_category_name, t.product_category_name_english,
+       COUNT(*) AS units_sold, SUM(i.price) AS total_revenue,
+       ROUND(SUM(i.price) / COUNT(*), 2) AS avg_unit_price
+FROM order_items i
+JOIN products p ON p.product_id = i.product_id
+LEFT JOIN category_translation t
+       ON t.product_category_name = p.product_category_name
+GROUP BY i.product_id, p.product_category_name, t.product_category_name_english
+ORDER BY units_sold DESC, total_revenue DESC, i.product_id ASC
+LIMIT 20;
+```
+
+Verified reconciliation: the API's 20 rows match this query row for row —
+ids, categories, unit counts, revenue and average unit price. The first three
+are the rows above; the uncategorised product `5a848e4ab52fd5445cdc07aab1c40e48`
+(`197` units, `24229.03`, `122.99`) ranks 14th with
+`"display_category": "Uncategorized"`.
+
+What this includes and excludes:
+
+* **One row = one sold item.** `order_items` is keyed by
+  `(order_id, order_item_id)` and has no quantity column, so `units_sold` is a
+  row count. An order with two units of a product has two rows.
+* **Merchandise only.** Freight is excluded from both `total_revenue` and
+  `average_unit_price`.
+* **Every order status.** No join to `orders` and no status filter, so a product
+  sold in a canceled order still counts, exactly as in `/revenue`.
+* **Products without translations stay visible.** The join to
+  `category_translation` is a left join; `pc_gamer` and
+  `portateis_cozinha_e_preparadores_de_alimentos` have no translation row, and
+  products with no category at all are shown with both category fields `null`.
+* **One display label.** `display_category` is English, else Portuguese, else
+  `Uncategorized`. The rule uses `is None` checks, so an empty string is never
+  relabelled.
+* **Deterministic ranking.** Volume first, then revenue, then product id. Ties
+  on volume are common (many products sell once), so the revenue break does real
+  work and the id break guarantees a stable page.
+* **`Decimal`, two decimals, half-up.** `average_unit_price` is
+  `total_revenue / units_sold` computed in Python from the exact summed decimal.
+* **Empty database is defined:** an empty `products` list.
+
 ## 6. Verification
 
 ```bash
@@ -575,6 +649,7 @@ curl -s http://127.0.0.1:8000/api/v1/analytics/customers/repeat
 curl -s http://127.0.0.1:8000/api/v1/analytics/reviews/distribution
 curl -s http://127.0.0.1:8000/api/v1/analytics/payments/methods
 curl -s http://127.0.0.1:8000/api/v1/analytics/delivery/summary
+curl -s "http://127.0.0.1:8000/api/v1/analytics/products/top?limit=20"
 ```
 
 Cross-check the category breakdown in SQL (the query shown above); summing its
@@ -617,6 +692,7 @@ app/
   api/routes/reviews.py     GET /api/v1/analytics/reviews/distribution
   api/routes/payments.py    GET /api/v1/analytics/payments/methods
   api/routes/delivery.py    GET /api/v1/analytics/delivery/summary
+  api/routes/products.py    GET /api/v1/analytics/products/top
   errors.py                 outage vs. bug classification for SQLAlchemy errors
   main.py                   FastAPI app
 ingestion/                  CSV -> MySQL loader (unchanged by the API work)

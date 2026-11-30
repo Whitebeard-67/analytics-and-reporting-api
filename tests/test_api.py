@@ -20,6 +20,7 @@ from tests.factories import (
     seed_delivery_rows,
     seed_monthly_rows,
     seed_payment_rows,
+    seed_product_rows,
     seed_review_rows,
     seed_revenue_rows,
 )
@@ -316,6 +317,123 @@ def test_total_revenue_matches_sum_of_categories(
         "30.75"
     )
     assert sum(row["order_items_counted"] for row in categories) == 3
+
+
+PRODUCTS_DEFINITION = (
+    "Each order_items row is one sold item; freight is excluded and every "
+    "order status is counted, so revenue matches the all-status total. "
+    "Sorted by units_sold descending, then total_revenue descending, then "
+    "product_id ascending."
+)
+
+
+def test_top_products_endpoint_returns_documented_payload(
+    client: TestClient, session: Session
+) -> None:
+    seed_product_rows(
+        session,
+        [
+            ("a", "beleza_saude", "health_beauty", "10.00"),
+            ("a", "beleza_saude", "health_beauty", "15.00"),
+            ("b", None, None, "20.00"),
+        ],
+    )
+
+    response = client.get("/api/v1/analytics/products/top")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "products": [
+            {
+                "product_id": "t0000000000000000000000000000001",
+                "category_name": "beleza_saude",
+                "category_name_english": "health_beauty",
+                "display_category": "health_beauty",
+                "units_sold": 2,
+                "total_revenue": "25.00",
+                "average_unit_price": "12.50",
+            },
+            {
+                "product_id": "t0000000000000000000000000000002",
+                "category_name": None,
+                "category_name_english": None,
+                "display_category": "Uncategorized",
+                "units_sold": 1,
+                "total_revenue": "20.00",
+                "average_unit_price": "20.00",
+            },
+        ],
+        "definition": PRODUCTS_DEFINITION,
+        "status_filter": "none",
+    }
+
+
+def test_top_products_endpoint_limit_validation(
+    client: TestClient, session: Session
+) -> None:
+    seed_product_rows(
+        session,
+        [
+            ("a", None, None, "1.00"),
+            ("b", None, None, "1.00"),
+            ("b", None, None, "1.00"),
+            ("c", None, None, "1.00"),
+            ("c", None, None, "1.00"),
+            ("c", None, None, "1.00"),
+        ],
+    )
+
+    assert len(client.get("/api/v1/analytics/products/top").json()["products"]) == 3
+    assert (
+        len(
+            client.get("/api/v1/analytics/products/top?limit=1").json()["products"]
+        )
+        == 1
+    )
+    assert client.get("/api/v1/analytics/products/top?limit=0").status_code == 422
+    assert client.get("/api/v1/analytics/products/top?limit=101").status_code == 422
+
+
+def test_top_products_endpoint_on_empty_dataset(client: TestClient) -> None:
+    response = client.get("/api/v1/analytics/products/top")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "products": [],
+        "definition": PRODUCTS_DEFINITION,
+        "status_filter": "none",
+    }
+
+
+def test_top_products_endpoint_preserves_existing_endpoints(
+    client: TestClient, session: Session
+) -> None:
+    seed_product_rows(
+        session,
+        [("a", "beleza_saude", "health_beauty", "10.00")],
+    )
+
+    top = client.get("/api/v1/analytics/products/top").json()
+
+    assert top["products"][0]["units_sold"] == 1
+    assert client.get("/api/v1/analytics/revenue").json()["total_revenue"] == (
+        "10.00"
+    )
+    assert client.get("/api/v1/analytics/revenue/delivered").json()[
+        "total_revenue"
+    ] == "10.00"
+    assert len(
+        client.get("/api/v1/analytics/revenue/categories").json()["categories"]
+    ) == 1
+    assert client.get("/api/v1/analytics/customers/repeat").json()[
+        "unique_customers"
+    ] == 1
+    assert client.get("/api/v1/analytics/reviews/distribution").json()[
+        "total_reviews"
+    ] == 0
+    assert client.get("/api/v1/analytics/delivery/summary").json()[
+        "delivered_orders"
+    ] == 1
 
 
 DELIVERY_DEFINITION = (

@@ -58,6 +58,48 @@ class MonthlyRevenue:
 
 
 @dataclass(frozen=True)
+class TopProduct:
+    """One product's sales volume and merchandise revenue.
+
+    `average_unit_price` and `display_category` are properties rather than
+    stored fields so the rounding and fallback rules live in one place, exactly
+    like `CategoryRevenue.display_name`.
+    """
+
+    product_id: str
+    category_name: Optional[str]
+    category_name_english: Optional[str]
+    units_sold: int
+    total_revenue: Decimal
+
+    @property
+    def average_unit_price(self) -> Decimal:
+        """Mean price per sold item, two decimals, half-up.
+
+        `units_sold` is always >= 1 for a row returned by `top_products`, so the
+        division cannot fail; the guard is for the dataclass's own safety.
+        """
+        if self.units_sold == 0:
+            return Decimal("0.00")
+        return (self.total_revenue / Decimal(self.units_sold)).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+
+    @property
+    def display_category(self) -> str:
+        """English if translated, else Portuguese, else `Uncategorized`.
+
+        Explicit `is None` checks, matching `CategoryRevenue`: an empty string is
+        still a category value from the source data and must not be relabelled.
+        """
+        if self.category_name_english is not None:
+            return self.category_name_english
+        if self.category_name is not None:
+            return self.category_name
+        return UNCATEGORIZED_LABEL
+
+
+@dataclass(frozen=True)
 class DeliverySummary:
     delivered_orders: int
     orders_with_delivery_duration: int
@@ -227,6 +269,78 @@ def _average_days(total_seconds, count: int) -> Decimal:
     return (
         Decimal(str(total_seconds)) / (Decimal(count) * Decimal("86400"))
     ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def top_products(session: Session, limit: int = 20) -> List[TopProduct]:
+    """Best-selling products by units, with merchandise revenue per product.
+
+    Each `order_items` row is one sold item (the table's key is
+    `(order_id, order_item_id)`, so a quantity column does not exist). `price` is
+    the merchandise value and `freight_value` is excluded, so these rows
+    aggregate to the same money `/revenue` reports.
+
+    `orders` is deliberately **not** joined: without a status filter this counts
+    every order status, which is what keeps per-product revenue consistent with
+    the all-status total. Adding the join would silently turn this into a
+    delivered-only metric whose rows no longer add up to `/revenue`.
+
+    Join chain is `order_items -> products -> (LEFT) category_translation`:
+    products are inner-joined because an item without a product row cannot be
+    attributed a price to a catalogue entry, and the translation is a left join
+    because two categories in this dataset have no translation row. Those
+    products must still appear, with a `NULL` English name.
+
+    Grouping is by `product_id` (plus the two category columns, which MySQL's
+    `ONLY_FULL_GROUP_BY` requires in the select list). `product_id` is the
+    primary key of `products`, so no two products merge.
+
+    Sort order is `units_sold DESC, total_revenue DESC, product_id ASC`: the
+    revenue break separates products with equal volume, and the id break makes
+    the result deterministic when both are equal. `limit` is applied after
+    ordering, so it is the top N, not a sample.
+
+    The average unit price is computed in Python from the exact summed decimal
+    so it rounds half-up identically on MySQL and SQLite.
+    """
+    units = func.count()
+    revenue = func.coalesce(func.sum(OrderItem.price), 0)
+
+    statement = (
+        select(
+            OrderItem.product_id,
+            Product.product_category_name,
+            CategoryTranslation.product_category_name_english,
+            units.label("units_sold"),
+            revenue.label("total_revenue"),
+        )
+        .select_from(OrderItem)
+        .join(Product, Product.product_id == OrderItem.product_id)
+        .outerjoin(
+            CategoryTranslation,
+            CategoryTranslation.product_category_name
+            == Product.product_category_name,
+        )
+        .group_by(
+            OrderItem.product_id,
+            Product.product_category_name,
+            CategoryTranslation.product_category_name_english,
+        )
+        .order_by(units.desc(), revenue.desc(), OrderItem.product_id.asc())
+        .limit(limit)
+    )
+
+    return [
+        TopProduct(
+            product_id=row.product_id,
+            category_name=row.product_category_name,
+            category_name_english=row.product_category_name_english,
+            units_sold=int(row.units_sold),
+            total_revenue=Decimal(str(row.total_revenue)).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            ),
+        )
+        for row in session.execute(statement).all()
+    ]
 
 
 def delivery_summary(session: Session) -> DeliverySummary:

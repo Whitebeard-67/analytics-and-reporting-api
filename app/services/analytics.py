@@ -22,6 +22,7 @@ from ..repositories.analytics import (
     RepeatCustomerSummary,
     ReviewDistribution,
     RevenueTotals,
+    TopProduct,
 )
 
 
@@ -41,6 +42,14 @@ class AnalyticsService:
         silently changing meaning later.
         """
         return analytics_queries.delivered_revenue(self._session)
+
+    def top_products(self, limit: int = 20) -> List[TopProduct]:
+        """Best-selling products by units sold, with merchandise revenue.
+
+        Each `order_items` row is one item, freight is excluded, and every order
+        status is counted, so revenue reconciles with `/revenue`.
+        """
+        return analytics_queries.top_products(self._session, limit=limit)
 
     def delivery_summary(self) -> DeliverySummary:
         """Delivery performance for delivered orders: durations and lateness.

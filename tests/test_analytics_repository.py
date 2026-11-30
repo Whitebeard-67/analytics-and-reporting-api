@@ -18,6 +18,7 @@ from app.repositories.analytics import (
     payment_methods,
     repeat_customer_summary,
     review_distribution,
+    top_products,
     revenue_by_category,
     total_revenue,
 )
@@ -27,6 +28,7 @@ from tests.factories import (
     seed_delivery_rows,
     seed_monthly_rows,
     seed_payment_rows,
+    seed_product_rows,
     seed_revenue_rows,
     seed_review_rows,
 )
@@ -174,6 +176,119 @@ def test_monthly_revenue_date_filter_is_inclusive_start_exclusive_end(
     assert [row.month for row in rows] == ["2018-02"]
     assert rows[0].total == Decimal("5.00")
     assert rows[0].item_count == 2
+
+
+def test_top_products_counts_multiple_items_of_one_product(
+    session: Session,
+) -> None:
+    seed_product_rows(
+        session,
+        [
+            ("p1", "beleza_saude", "health_beauty", "10.00"),
+            ("p1", "beleza_saude", "health_beauty", "15.00"),
+            ("p2", "cama_mesa_banho", "bed_bath_table", "20.00"),
+        ],
+    )
+
+    products = top_products(session)
+
+    assert len(products) == 2
+    first, second = products
+    assert first.units_sold == 2
+    assert first.total_revenue == Decimal("25.00")
+    assert first.average_unit_price == Decimal("12.50")
+    assert second.units_sold == 1
+    assert second.total_revenue == Decimal("20.00")
+
+
+def test_top_products_ranks_units_then_revenue_then_id(session: Session) -> None:
+    seed_product_rows(
+        session,
+        [
+            ("pd", "utilidades_domesticas", "housewares", "1.00"),
+            ("pd", "utilidades_domesticas", "housewares", "1.00"),
+            ("pd", "utilidades_domesticas", "housewares", "1.00"),
+            ("pb", "moveis_decoracao", "furniture_decor", "10.00"),
+            ("pb", "moveis_decoracao", "furniture_decor", "20.00"),
+            ("pc", "moveis_decoracao", "furniture_decor", "15.00"),
+            ("pc", "moveis_decoracao", "furniture_decor", "15.00"),
+            ("pa", "moveis_decoracao", "furniture_decor", "5.00"),
+            ("pa", "moveis_decoracao", "furniture_decor", "5.00"),
+        ],
+    )
+
+    products = top_products(session)
+
+    assert [(p.units_sold, p.total_revenue) for p in products] == [
+        (3, Decimal("3.00")),
+        (2, Decimal("30.00")),
+        (2, Decimal("30.00")),
+        (2, Decimal("10.00")),
+    ]
+    # Equal units and equal revenue: the lower product_id must come first.
+    assert products[1].product_id < products[2].product_id
+
+
+def test_top_products_rounds_average_unit_price(session: Session) -> None:
+    seed_product_rows(
+        session,
+        [
+            ("pr", "beleza_saude", "health_beauty", "10.00"),
+            ("pr", "beleza_saude", "health_beauty", "10.00"),
+            ("pr", "beleza_saude", "health_beauty", "10.02"),
+        ],
+    )
+
+    product = top_products(session)[0]
+
+    assert product.total_revenue == Decimal("30.02")
+    assert product.average_unit_price == Decimal("10.01")
+    assert isinstance(product.average_unit_price, Decimal)
+
+
+def test_top_products_category_display_rules(session: Session) -> None:
+    seed_product_rows(
+        session,
+        [
+            ("translated", "beleza_saude", "health_beauty", "10.00"),
+            ("untranslated", "pc_gamer", None, "10.00"),
+            ("uncategorised", None, None, "10.00"),
+        ],
+    )
+
+    by_id = {p.product_id: p for p in top_products(session)}
+    translated = by_id["t0000000000000000000000000000001"]
+    untranslated = by_id["t0000000000000000000000000000002"]
+    uncategorised = by_id["t0000000000000000000000000000003"]
+
+    assert translated.display_category == "health_beauty"
+    assert untranslated.display_category == "pc_gamer"
+    assert untranslated.category_name_english is None
+    assert uncategorised.display_category == "Uncategorized"
+    assert uncategorised.category_name is None
+    assert uncategorised.category_name_english is None
+
+
+def test_top_products_respects_limit(session: Session) -> None:
+    seed_product_rows(
+        session,
+        [
+            ("a", None, None, "1.00"),
+            ("b", None, None, "1.00"),
+            ("b", None, None, "1.00"),
+            ("c", None, None, "1.00"),
+            ("c", None, None, "1.00"),
+            ("c", None, None, "1.00"),
+        ],
+    )
+
+    assert len(top_products(session, limit=1)) == 1
+    assert len(top_products(session, limit=2)) == 2
+    assert len(top_products(session)) == 3
+
+
+def test_top_products_empty_dataset(session: Session) -> None:
+    assert top_products(session) == []
 
 
 def test_delivery_summary_considers_delivered_orders_only(session: Session) -> None:

@@ -11,7 +11,15 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 
-from .api.routes import analytics, customers, delivery, health, payments, reviews
+from .api.routes import (
+    analytics,
+    customers,
+    delivery,
+    health,
+    payments,
+    products,
+    reviews,
+)
 from .errors import is_database_unavailable
 
 DESCRIPTION = """
@@ -59,3 +67,4 @@ app.include_router(customers.router, prefix="/api/v1/analytics")
 app.include_router(reviews.router, prefix="/api/v1/analytics")
 app.include_router(payments.router, prefix="/api/v1/analytics")
 app.include_router(delivery.router, prefix="/api/v1/analytics")
+app.include_router(products.router, prefix="/api/v1/analytics")

@@ -57,6 +57,66 @@ def seed_revenue_rows(
     session.commit()
 
 
+def seed_product_rows(
+    session: Session,
+    rows: Sequence[Tuple[str, Optional[str], Optional[str], str]],
+) -> None:
+    """Insert order items for top-product tests.
+
+    `rows` is `(product_key, category, english, price)`. Rows sharing a
+    `product_key` land on the **same** product with one order each, which is how
+    a product earns several sold units; different keys create different products.
+    The first row seen for a key fixes its category. A translation row is created
+    on demand when `english` is given.
+    """
+    session.add(Customer(customer_id=CUSTOMER_ID, customer_unique_id="u" * 32))
+    session.add(Seller(seller_id=SELLER_ID))
+
+    products = {}
+    translations = set()
+
+    for index, (key, category, english, price) in enumerate(rows, start=1):
+        if key not in products:
+            product_id = f"t{len(products) + 1:031d}"
+            session.add(
+                Product(product_id=product_id, product_category_name=category)
+            )
+            if (
+                category is not None
+                and english is not None
+                and (category, english) not in translations
+            ):
+                session.add(
+                    CategoryTranslation(
+                        product_category_name=category,
+                        product_category_name_english=english,
+                    )
+                )
+                translations.add((category, english))
+            products[key] = product_id
+
+        order_id = f"z{index:031d}"
+        session.add(
+            Order(
+                order_id=order_id,
+                customer_id=CUSTOMER_ID,
+                order_status="delivered",
+            )
+        )
+        session.add(
+            OrderItem(
+                order_id=order_id,
+                order_item_id=1,
+                product_id=products[key],
+                seller_id=SELLER_ID,
+                price=Decimal(price),
+                freight_value=Decimal("0.00"),
+            )
+        )
+
+    session.commit()
+
+
 def seed_delivery_rows(
     session: Session,
     rows: Sequence[Tuple[str, Optional[datetime], Optional[datetime], Optional[datetime]]],
