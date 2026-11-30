@@ -14,11 +14,16 @@ from typing import List, Optional
 from sqlalchemy import String, func, select
 from sqlalchemy.orm import Session
 
-from ..models import Order, OrderItem
+from ..models import CategoryTranslation, Order, OrderItem, Product
 
 # The only order status that means the sale was actually fulfilled. Kept as a
 # constant so the query and the response `definition` string cannot drift apart.
 DELIVERED_STATUS = "delivered"
+
+# Label used when a product has no `product_category_name` at all. Such products
+# cannot be grouped under any real category, so they get one explicit bucket
+# instead of being silently dropped or merged into an arbitrary category.
+UNCATEGORIZED_LABEL = "Uncategorized"
 
 
 @dataclass(frozen=True)
@@ -32,6 +37,37 @@ class MonthlyRevenue:
     month: str  # `YYYY-MM`
     total: Decimal
     item_count: int
+
+
+@dataclass(frozen=True)
+class CategoryRevenue:
+    """One product category's merchandise revenue.
+
+    `category_name` is the original Portuguese value and stays `None` for
+    products with no category. `category_name_english` is `None` either when the
+    category has no translation row or when there is no category at all, which
+    is why `display_name` exists: callers get one label without having to
+    reimplement the fallback rules.
+    """
+
+    category_name: Optional[str]
+    category_name_english: Optional[str]
+    total: Decimal
+    item_count: int
+
+    @property
+    def display_name(self) -> str:
+        """English if translated, else Portuguese, else `Uncategorized`.
+
+        The `is None` checks are explicit rather than truthiness tests: an empty
+        string is still a category value from the source data and must not be
+        relabelled as uncategorized.
+        """
+        if self.category_name_english is not None:
+            return self.category_name_english
+        if self.category_name is not None:
+            return self.category_name
+        return UNCATEGORIZED_LABEL
 
 
 def total_revenue(session: Session) -> RevenueTotals:
@@ -82,6 +118,74 @@ def delivered_revenue(session: Session) -> RevenueTotals:
     )
     total, item_count = session.execute(statement).one()
     return RevenueTotals(total=Decimal(str(total)), item_count=int(item_count))
+
+
+def revenue_by_category(session: Session, limit: int = 20) -> List[CategoryRevenue]:
+    """Return `SUM(order_items.price)` per product category, largest first.
+
+    The grouping key is `products.product_category_name` — the **Portuguese**
+    source value — and not the translated English label. Two Portuguese
+    categories could share an English name (or one could be missing a
+    translation), and grouping on the translation would silently merge distinct
+    categories in the first case and dump them into a `NULL` bucket in the
+    second. Grouping on the original name also means no translation row is
+    required for a category to be counted.
+
+    The join chain is `order_items -> products -> (LEFT) category_translation`:
+
+    * inner join to `products`, because an item with no product cannot be
+      attributed a category;
+    * **left** join to `category_translation`, because two categories in this
+      dataset (`pc_gamer`, `portateis_cozinha_e_preparadores_de_alimentos`) have
+      no translation row. An inner join would drop those products instead of
+      reporting them with a `NULL` English name.
+
+    Products with `product_category_name IS NULL` form one group keyed by
+    `NULL`, surfaced as the explicit `Uncategorized` bucket (`display_name`).
+
+    `orders` is deliberately **not** joined: `total_revenue` also reads
+    `order_items` alone, so this metric counts every order status and its rows
+    add up to exactly the `/revenue` figure. A status filter would need the
+    order join, and that is the separate `/revenue/delivered` metric.
+
+    `limit` is applied after ordering, so it is "the top N categories", not an
+    arbitrary sample. Ties in revenue break on the Portuguese name ascending, so
+    the same data always returns the same rows in the same order.
+    """
+    revenue = func.coalesce(func.sum(OrderItem.price), 0)
+
+    statement = (
+        select(
+            Product.product_category_name,
+            CategoryTranslation.product_category_name_english,
+            revenue.label("total_revenue"),
+            func.count(OrderItem.order_id),
+        )
+        .select_from(OrderItem)
+        .join(Product, Product.product_id == OrderItem.product_id)
+        .outerjoin(
+            CategoryTranslation,
+            CategoryTranslation.product_category_name
+            == Product.product_category_name,
+        )
+        .group_by(
+            Product.product_category_name,
+            CategoryTranslation.product_category_name_english,
+        )
+        .order_by(revenue.desc(), Product.product_category_name.asc())
+        .limit(limit)
+    )
+
+    rows = session.execute(statement).all()
+    return [
+        CategoryRevenue(
+            category_name=category_name,
+            category_name_english=category_name_english,
+            total=Decimal(str(total)),
+            item_count=int(item_count),
+        )
+        for category_name, category_name_english, total, item_count in rows
+    ]
 
 
 def monthly_revenue(

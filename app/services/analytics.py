@@ -14,7 +14,7 @@ from typing import List, Optional
 from sqlalchemy.orm import Session
 
 from ..repositories import analytics as analytics_queries
-from ..repositories.analytics import MonthlyRevenue, RevenueTotals
+from ..repositories.analytics import CategoryRevenue, MonthlyRevenue, RevenueTotals
 
 
 class AnalyticsService:
@@ -33,6 +33,15 @@ class AnalyticsService:
         silently changing meaning later.
         """
         return analytics_queries.delivered_revenue(self._session)
+
+    def revenue_by_category(self, limit: int = 20) -> List[CategoryRevenue]:
+        """Merchandise revenue per product category, all order statuses included.
+
+        Same money definition as `total_revenue` (`SUM(order_items.price)`,
+        freight excluded), split by the original Portuguese category name. The
+        rows are ordered by revenue descending; `limit` keeps only the top N.
+        """
+        return analytics_queries.revenue_by_category(self._session, limit=limit)
 
     def monthly_revenue(
         self,

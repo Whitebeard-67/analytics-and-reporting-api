@@ -217,6 +217,86 @@ What this includes and excludes:
   contributes nothing; the one order in this dataset with a `NULL` purchase
   timestamp would be skipped as well.
 
+### `GET /api/v1/analytics/revenue/categories`
+
+**Definition:** the same merchandise revenue as `/revenue` —
+`SUM(order_items.price)`, freight excluded, **every order status** — grouped by
+the original Portuguese `products.product_category_name`.
+
+| Query parameter | Required | Meaning |
+| --- | --- | --- |
+| `limit` | no | Number of categories to return, 1–100, default **20**. Applied *after* sorting, so it is the top N by revenue. Anything outside 1–100 is a **422**. |
+
+```json
+{
+  "categories": [
+    {
+      "category_name": "beleza_saude",
+      "category_name_english": "health_beauty",
+      "display_name": "health_beauty",
+      "total_revenue": "1258681.34",
+      "order_items_counted": 9670
+    },
+    {
+      "category_name": "relogios_presentes",
+      "category_name_english": "watches_gifts",
+      "display_name": "watches_gifts",
+      "total_revenue": "1205005.68",
+      "order_items_counted": 5991
+    }
+  ],
+  "currency": "BRL",
+  "definition": "SUM(order_items.price) grouped by products.product_category_name",
+  "status_filter": "none"
+}
+```
+
+Only the first two rows are shown. With `?limit=100` the loaded dataset returns
+**74** groups (73 distinct Portuguese category names plus `Uncategorized`) which sum to
+exactly `13591643.70` over `112650` items — the same figures as
+`GET /api/v1/analytics/revenue`. That equality is the point: this endpoint is a
+re-grouping of the all-status total, not a new or narrower metric. Because
+`limit` defaults to 20, summing the default response does **not** reach the
+total; that is expected, not a bug.
+
+The same query in SQL:
+
+```sql
+SELECT p.product_category_name, t.product_category_name_english,
+       COUNT(*) AS items, SUM(i.price) AS revenue
+FROM order_items i
+JOIN products p ON p.product_id = i.product_id
+LEFT JOIN category_translation t
+       ON t.product_category_name = p.product_category_name
+GROUP BY p.product_category_name, t.product_category_name_english
+ORDER BY SUM(i.price) DESC, p.product_category_name ASC;
+```
+
+What this includes and excludes:
+
+* **All statuses.** Like `/revenue` and `/revenue/monthly`, no status filter is
+  applied: canceled and unavailable items still count. `"status_filter": "none"`
+  says so in the payload. For realised revenue use
+  `GET /api/v1/analytics/revenue/delivered`, which is a different metric.
+* **Freight excluded.** `price` only, never `price + freight_value`.
+* **Grouped by the Portuguese name, not the English one.** Two Portuguese
+  categories could map to the same English label, so grouping on the translation
+  would merge them. The original `product_category_name` is the grouping key;
+  the English name is decoration on each row.
+* **`LEFT JOIN` to `category_translation`.** Two categories in this dataset
+  (`pc_gamer`, `portateis_cozinha_e_preparadores_de_alimentos`) have no
+  translation row. They are still returned, with `category_name_english: null`
+  and `display_name` equal to the Portuguese name, instead of being dropped by
+  an inner join.
+* **`Uncategorized` is one explicit group.** Products whose
+  `product_category_name` is `NULL` have `category_name: null`,
+  `category_name_english: null` and `display_name: "Uncategorized"`. In the
+  loaded dataset that group is `1603` items worth `179535.28`, and it is counted
+  in the 74 groups above. Alternate groupings (one per missing product, or
+  silently dropping them) would break the cross-check against the total.
+* **Deterministic order.** Revenue descending, then Portuguese name ascending
+  to break ties, so repeated calls return identical ordering.
+
 ## 6. Verification
 
 ```bash
@@ -229,7 +309,11 @@ curl -s http://127.0.0.1:8000/api/v1/analytics/revenue
 curl -s http://127.0.0.1:8000/api/v1/analytics/revenue/delivered
 curl -s http://127.0.0.1:8000/api/v1/analytics/revenue/monthly
 curl -s "http://127.0.0.1:8000/api/v1/analytics/revenue/monthly?start_date=2018-01-01&end_date=2018-04-01"
+curl -s "http://127.0.0.1:8000/api/v1/analytics/revenue/categories?limit=100"
 ```
+
+Cross-check the category breakdown in SQL (the query shown above); summing its
+revenue column must return `13591643.70` over `112650` items.
 
 Cross-check the monthly figures in SQL:
 
@@ -263,7 +347,7 @@ app/
   repositories/analytics.py the SQL (SUM(order_items.price))
   services/analytics.py     metric definitions
   api/routes/health.py      GET /health
-  api/routes/analytics.py   GET /api/v1/analytics/revenue[/delivered|/monthly]
+  api/routes/analytics.py   GET /api/v1/analytics/revenue[/delivered|/monthly|/categories]
   errors.py                 outage vs. bug classification for SQLAlchemy errors
   main.py                   FastAPI app
 ingestion/                  CSV -> MySQL loader (unchanged by the API work)

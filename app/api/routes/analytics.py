@@ -13,6 +13,8 @@ from sqlalchemy.orm import Session
 
 from ...db import get_session
 from ...schemas import (
+    CategoryRevenueResponse,
+    CategoryRevenueRow,
     DeliveredRevenueResponse,
     MonthlyRevenuePoint,
     MonthlyRevenueResponse,
@@ -59,6 +61,47 @@ def get_delivered_revenue(
     return DeliveredRevenueResponse(
         total_revenue=totals.total,
         order_items_counted=totals.item_count,
+    )
+
+
+@router.get(
+    "/revenue/categories",
+    response_model=CategoryRevenueResponse,
+    summary="Merchandise revenue by product category",
+    description=(
+        "Returns `SUM(order_items.price)` grouped by the original Portuguese "
+        "`products.product_category_name`, largest category first. Freight is "
+        "excluded. Every order status is counted, so this is **all-status "
+        "merchandise revenue, not delivered-only revenue** (see "
+        "`GET /analytics/revenue/delivered`).\n\n"
+        "Products without a category appear as one `Uncategorized` group. "
+        "Categories without a row in `category_translation` keep their "
+        "Portuguese name and report `category_name_english: null`.\n\n"
+        "`limit` returns the top N categories by revenue (default 20, maximum 100)."
+    ),
+    responses={422: {"description": "limit outside 1..100"}},
+)
+def get_revenue_by_category(
+    limit: int = Query(
+        20,
+        ge=1,
+        le=100,
+        description="Maximum number of categories to return, largest revenue first.",
+    ),
+    session: Session = Depends(get_session),
+) -> CategoryRevenueResponse:
+    rows = AnalyticsService(session).revenue_by_category(limit=limit)
+    return CategoryRevenueResponse(
+        categories=[
+            CategoryRevenueRow(
+                category_name=row.category_name,
+                category_name_english=row.category_name_english,
+                display_name=row.display_name,
+                total_revenue=row.total,
+                order_items_counted=row.item_count,
+            )
+            for row in rows
+        ]
     )
 
 

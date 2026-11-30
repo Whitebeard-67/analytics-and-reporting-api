@@ -5,6 +5,7 @@ injection, real response serialisation, but no network socket and no uvicorn.
 """
 
 from datetime import datetime
+from decimal import Decimal
 from typing import Iterator
 
 from fastapi.testclient import TestClient
@@ -13,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.db import get_session
 from app.main import app
-from tests.factories import seed_monthly_rows, seed_revenue_rows
+from tests.factories import seed_category_rows, seed_monthly_rows, seed_revenue_rows
 
 
 def test_health_reports_database_ok(client: TestClient) -> None:
@@ -166,6 +167,147 @@ def test_monthly_revenue_endpoint_rejects_unparseable_date(client: TestClient) -
     )
 
     assert response.status_code == 422
+
+
+def test_category_revenue_endpoint_returns_documented_payload(
+    client: TestClient, session: Session
+) -> None:
+    seed_category_rows(
+        session,
+        [
+            ("10.10", "beleza_saude", "health_beauty", "delivered"),
+            ("5.05", "beleza_saude", "health_beauty", "canceled"),
+            ("0.20", "pc_gamer", None, "shipped"),
+            ("1.00", None, None, "delivered"),
+        ],
+    )
+
+    response = client.get("/api/v1/analytics/revenue/categories")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["categories"] == [
+        {
+            "category_name": "beleza_saude",
+            "category_name_english": "health_beauty",
+            "display_name": "health_beauty",
+            "total_revenue": "15.15",
+            "order_items_counted": 2,
+        },
+        {
+            "category_name": None,
+            "category_name_english": None,
+            "display_name": "Uncategorized",
+            "total_revenue": "1.00",
+            "order_items_counted": 1,
+        },
+        {
+            "category_name": "pc_gamer",
+            "category_name_english": None,
+            "display_name": "pc_gamer",
+            "total_revenue": "0.20",
+            "order_items_counted": 1,
+        },
+    ]
+    assert body["currency"] == "BRL"
+    assert body["definition"] == (
+        "SUM(order_items.price) grouped by products.product_category_name"
+    )
+    assert body["status_filter"] == "none"
+
+
+def test_category_revenue_endpoint_applies_limit(
+    client: TestClient, session: Session
+) -> None:
+    seed_category_rows(
+        session,
+        [
+            ("1.00", "a", "A", "delivered"),
+            ("3.00", "b", "B", "delivered"),
+            ("2.00", "c", "C", "delivered"),
+        ],
+    )
+
+    response = client.get(
+        "/api/v1/analytics/revenue/categories", params={"limit": 2}
+    )
+
+    assert response.status_code == 200
+    assert [row["category_name"] for row in response.json()["categories"]] == [
+        "b",
+        "c",
+    ]
+
+
+def test_category_revenue_endpoint_defaults_to_twenty(
+    client: TestClient, session: Session
+) -> None:
+    seed_category_rows(
+        session,
+        [(f"1.00", f"cat_{index:02d}", f"Cat {index}", "delivered") for index in range(25)],
+    )
+
+    response = client.get("/api/v1/analytics/revenue/categories")
+
+    assert response.status_code == 200
+    assert len(response.json()["categories"]) == 20
+
+
+def test_category_revenue_endpoint_rejects_limit_outside_bounds(
+    client: TestClient,
+) -> None:
+    for limit in (0, 101):
+        response = client.get(
+            "/api/v1/analytics/revenue/categories", params={"limit": limit}
+        )
+        assert response.status_code == 422, limit
+
+
+def test_category_revenue_endpoint_accepts_boundary_limits(
+    client: TestClient, session: Session
+) -> None:
+    seed_category_rows(session, [("1.00", "a", "A", "delivered")])
+
+    for limit in (1, 100):
+        response = client.get(
+            "/api/v1/analytics/revenue/categories", params={"limit": limit}
+        )
+        assert response.status_code == 200, limit
+
+
+def test_category_revenue_endpoint_on_empty_dataset(client: TestClient) -> None:
+    response = client.get("/api/v1/analytics/revenue/categories")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["categories"] == []
+    assert body["status_filter"] == "none"
+
+
+def test_total_revenue_matches_sum_of_categories(
+    client: TestClient, session: Session
+) -> None:
+    """The category breakdown must not change the total-revenue definition."""
+    seed_category_rows(
+        session,
+        [
+            ("10.50", "a", "A", "delivered"),
+            ("20.00", "b", "B", "canceled"),
+            ("0.25", None, None, "shipped"),
+        ],
+    )
+
+    total = client.get("/api/v1/analytics/revenue").json()
+    categories = client.get(
+        "/api/v1/analytics/revenue/categories", params={"limit": 100}
+    ).json()["categories"]
+
+    assert total["total_revenue"] == "30.75"
+    assert total["order_items_counted"] == 3
+    assert sum(Decimal(row["total_revenue"]) for row in categories) == Decimal(
+        "30.75"
+    )
+    assert sum(row["order_items_counted"] for row in categories) == 3
 
 
 def test_analytics_returns_503_when_database_is_unavailable() -> None:

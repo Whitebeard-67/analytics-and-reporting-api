@@ -12,7 +12,7 @@ them.
 """
 
 from decimal import Decimal
-from typing import List
+from typing import List, Optional
 
 from pydantic import BaseModel, Field, field_serializer
 
@@ -87,6 +87,69 @@ class MonthlyRevenuePoint(BaseModel):
     @field_serializer("total_revenue")
     def _serialise_money(self, value: Decimal) -> str:
         return _money(value)
+
+
+class CategoryRevenueRow(BaseModel):
+    """One product category in the revenue-by-category breakdown.
+
+    `category_name` keeps the original Portuguese value because it is the true
+    grouping key; `category_name_english` is `null` when no translation row
+    exists. `display_name` is the label a report should print: English if
+    translated, otherwise Portuguese, otherwise `Uncategorized`.
+    """
+
+    category_name: Optional[str] = Field(
+        default=None,
+        examples=["beleza_saude"],
+        description="Original Portuguese `products.product_category_name`, or null when uncategorized.",
+    )
+    category_name_english: Optional[str] = Field(
+        default=None,
+        examples=["health_beauty"],
+        description="Translated name, or null when the category has no translation.",
+    )
+    display_name: str = Field(
+        examples=["health_beauty"],
+        description=(
+            "English name when available, else the Portuguese name, else "
+            "`Uncategorized` for products with no category."
+        ),
+    )
+    total_revenue: Decimal = Field(examples=["1412871.99"])
+    order_items_counted: int = Field(examples=[9460])
+
+    @field_serializer("total_revenue")
+    def _serialise_money(self, value: Decimal) -> str:
+        return _money(value)
+
+
+class CategoryRevenueResponse(BaseModel):
+    """Merchandise revenue per product category, largest category first.
+
+    Same definition as `RevenueResponse` — `SUM(order_items.price)`, freight
+    excluded, every order status — but grouped by the original Portuguese
+    category name. This is **all-status merchandise revenue, not delivered-only
+    revenue**; `status_filter: "none"` states that in the payload.
+
+    `limit` trims this to the top N categories by revenue, so summing the
+    returned rows only reproduces the total-revenue figure when the limit is at
+    least the number of distinct categories.
+    """
+
+    categories: List[CategoryRevenueRow]
+    currency: str = Field(default="BRL", examples=["BRL"])
+    definition: str = Field(
+        default="SUM(order_items.price) grouped by products.product_category_name",
+        examples=["SUM(order_items.price) grouped by products.product_category_name"],
+    )
+    status_filter: str = Field(
+        default="none",
+        examples=["none"],
+        description=(
+            "`none` means every order status is counted: all-status merchandise "
+            "revenue, not delivered-only revenue."
+        ),
+    )
 
 
 class MonthlyRevenueResponse(BaseModel):
