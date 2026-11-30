@@ -8,13 +8,20 @@ and the query tests do not need a running web server.
 
 from dataclasses import dataclass
 from datetime import date, datetime, time
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import List, Optional
 
-from sqlalchemy import String, func, select
+from sqlalchemy import String, case, func, select
 from sqlalchemy.orm import Session
 
-from ..models import CategoryTranslation, Order, OrderItem, Product
+from ..models import (
+    CategoryTranslation,
+    Customer,
+    Order,
+    OrderItem,
+    OrderReview,
+    Product,
+)
 
 # The only order status that means the sale was actually fulfilled. Kept as a
 # constant so the query and the response `definition` string cannot drift apart.
@@ -24,6 +31,16 @@ DELIVERED_STATUS = "delivered"
 # cannot be grouped under any real category, so they get one explicit bucket
 # instead of being silently dropped or merged into an arbitrary category.
 UNCATEGORIZED_LABEL = "Uncategorized"
+
+# A repeat customer is one who placed at least this many distinct orders. Kept as
+# a named constant because the number appears in the query, the response
+# `definition` string and the README, and those must not drift apart.
+REPEAT_ORDER_THRESHOLD = 2
+
+# The review score domain. The endpoint always returns exactly these buckets, in
+# this order, because a distribution chart needs all five whether or not the data
+# fills them.
+REVIEW_SCORES = (1, 2, 3, 4, 5)
 
 
 @dataclass(frozen=True)
@@ -37,6 +54,35 @@ class MonthlyRevenue:
     month: str  # `YYYY-MM`
     total: Decimal
     item_count: int
+
+
+@dataclass(frozen=True)
+class ReviewScoreBucket:
+    score: int
+    review_count: int
+    percentage: Decimal
+
+
+@dataclass(frozen=True)
+class ReviewDistribution:
+    total_reviews: int
+    average_review_score: Decimal
+    scores: List[ReviewScoreBucket]
+
+
+@dataclass(frozen=True)
+class RepeatCustomerSummary:
+    """Repeat-purchase behaviour of the customer base.
+
+    Counts are people, not order records: `unique_customers` is the number of
+    distinct `customer_unique_id` values, which is the only column that
+    identifies a real customer across orders.
+    """
+
+    unique_customers: int
+    repeat_customers: int
+    repeat_customer_rate_percent: Decimal
+    orders_from_repeat_customers: int
 
 
 @dataclass(frozen=True)
@@ -118,6 +164,151 @@ def delivered_revenue(session: Session) -> RevenueTotals:
     )
     total, item_count = session.execute(statement).one()
     return RevenueTotals(total=Decimal(str(total)), item_count=int(item_count))
+
+
+def review_distribution(session: Session) -> ReviewDistribution:
+    """Distribution of `order_reviews` rows across scores 1-5.
+
+    Counts **rows**, not orders and not distinct orders: `order_reviews` is keyed
+    by `(review_id, order_id)` because one review id can cover several orders, so
+    a `COUNT(DISTINCT order_id)` here would silently drop reviews. Every row is
+    one review of one order.
+
+    No status filter and no `orders` join: a review exists on its own, and a
+    review left on a canceled order is still a real satisfaction signal. Joining
+    `orders` would change the denominator and make this metric disagree with the
+    table it claims to describe.
+
+    The grouping query returns only scores that occur. The five-bucket shape, the
+    percentages and the average are built here in Python: a `LEFT JOIN` against
+    a score list would need a derived table that SQLite and MySQL spell
+    differently, and percentages computed in SQL would round differently per
+    engine. Doing both in Python with `Decimal` is both portable and exact.
+
+    `review_score` is nullable in the schema even though the loaded data has no
+    nulls. NULL rows are counted in `total_reviews` (they are rows in the table)
+    but cannot belong to a score bucket or contribute to the average, which is a
+    mean of the scores that exist. That keeps `total_reviews` honest about the
+    table while the five percentages still use the requested denominator.
+    """
+    rows = session.execute(
+        select(OrderReview.review_score, func.count()).group_by(
+            OrderReview.review_score
+        )
+    ).all()
+
+    counts = {score: int(count) for score, count in rows}
+    total_reviews = sum(counts.values())
+    scored_reviews = sum(count for score, count in counts.items() if score is not None)
+    score_sum = sum(
+        int(score) * count for score, count in counts.items() if score is not None
+    )
+
+    if scored_reviews == 0:
+        average = Decimal("0.00")
+    else:
+        average = (Decimal(score_sum) / Decimal(scored_reviews)).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+
+    buckets = []
+    for score in REVIEW_SCORES:
+        review_count = counts.get(score, 0)
+        if total_reviews == 0:
+            percentage = Decimal("0.00")
+        else:
+            percentage = (
+                Decimal(review_count) / Decimal(total_reviews) * Decimal(100)
+            ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        buckets.append(
+            ReviewScoreBucket(
+                score=score,
+                review_count=review_count,
+                percentage=percentage,
+            )
+        )
+
+    return ReviewDistribution(
+        total_reviews=total_reviews,
+        average_review_score=average,
+        scores=buckets,
+    )
+
+
+def repeat_customer_summary(session: Session) -> RepeatCustomerSummary:
+    """Return repeat-purchase totals grouped by `customers.customer_unique_id`.
+
+    The dataset gives every order its own `customers.customer_id` row, so a
+    person who ordered three times appears as three customer records sharing one
+    `customer_unique_id`. Grouping by `customer_id` would therefore report a
+    100% one-time-customer base, which is the opposite of the truth. Every
+    grouping and count below uses `customer_unique_id`.
+
+    Structure: a subquery first collapses the `customers -> orders` join to one
+    row per real customer with the number of **distinct** order ids they placed;
+    the outer query then derives all four numbers from that small result. Doing
+    the `>= 2` test in the outer query, rather than filtering the subquery, is
+    what makes one summary statement able to report the full base, the repeat
+    subset and the orders they account for without scanning `orders` twice.
+
+    `COUNT(DISTINCT o.order_id)` is defensive on purpose: `orders.order_id` is a
+    primary key today, so the distinct is a no-op, but it keeps the metric
+    correct if the join ever fans out (for example if a future query joins
+    `order_items` as well). Counting rows instead would inflate a customer's
+    order count and promote a one-time buyer to a repeat customer.
+
+    No status filter is applied: an order in any status is still an order the
+    customer placed. The response says `status_filter: "none"` so that is not
+    left implicit.
+
+    The percentage is computed in Python with `Decimal`, not SQL division. MySQL
+    and SQLite disagree on integer division and on how many decimals a division
+    keeps; doing the arithmetic here gives the same two-decimal, half-up result
+    on both. A separate `unique_customers == 0` branch avoids a division by zero
+    on an empty database and reports `0.00`, not `null`.
+    """
+    per_customer = (
+        select(
+            Customer.customer_unique_id.label("customer_unique_id"),
+            func.count(func.distinct(Order.order_id)).label("order_count"),
+        )
+        .select_from(Customer)
+        .join(Order, Order.customer_id == Customer.customer_id)
+        .group_by(Customer.customer_unique_id)
+        .subquery()
+    )
+
+    is_repeat = per_customer.c.order_count >= REPEAT_ORDER_THRESHOLD
+
+    statement = select(
+        func.count(per_customer.c.customer_unique_id),
+        func.coalesce(func.sum(case((is_repeat, 1), else_=0)), 0),
+        func.coalesce(
+            func.sum(case((is_repeat, per_customer.c.order_count), else_=0)), 0
+        ),
+    )
+
+    unique_customers, repeat_customers, orders_from_repeat = session.execute(
+        statement
+    ).one()
+
+    unique_customers = int(unique_customers)
+    repeat_customers = int(repeat_customers)
+    orders_from_repeat = int(orders_from_repeat)
+
+    if unique_customers == 0:
+        rate = Decimal("0.00")
+    else:
+        rate = (
+            Decimal(repeat_customers) / Decimal(unique_customers) * Decimal(100)
+        ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+    return RepeatCustomerSummary(
+        unique_customers=unique_customers,
+        repeat_customers=repeat_customers,
+        repeat_customer_rate_percent=rate,
+        orders_from_repeat_customers=orders_from_repeat,
+    )
 
 
 def revenue_by_category(session: Session, limit: int = 20) -> List[CategoryRevenue]:

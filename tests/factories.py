@@ -11,6 +11,7 @@ from app.models import (
     Customer,
     Order,
     OrderItem,
+    OrderReview,
     Product,
     Seller,
 )
@@ -51,6 +52,68 @@ def seed_revenue_rows(
                 freight_value=Decimal("0.00"),
             )
         )
+
+    session.commit()
+
+
+def seed_review_rows(session: Session, scores: Sequence[Optional[int]]) -> None:
+    """Insert one order review per score in `scores`.
+
+    Each review gets its own order (and customer) so the factory never depends on
+    how `order_reviews` is keyed. A `None` entry creates a row with a NULL score,
+    which the schema allows even though the loaded data has none.
+    """
+    for index, score in enumerate(scores, start=1):
+        customer_id = f"r{index:031d}"
+        order_id = f"e{index:031d}"
+        session.add(
+            Customer(customer_id=customer_id, customer_unique_id=customer_id)
+        )
+        session.add(
+            Order(order_id=order_id, customer_id=customer_id, order_status="delivered")
+        )
+        session.add(
+            OrderReview(
+                review_id=f"v{index:031d}",
+                order_id=order_id,
+                review_score=score,
+            )
+        )
+
+    session.commit()
+
+
+def seed_customer_orders(
+    session: Session,
+    rows: Sequence[Tuple[str, Sequence[str]]],
+) -> None:
+    """Insert one customer record and one order per status for each customer.
+
+    `rows` is `(customer_unique_id, [order_status, ...])`. Each order gets its
+    own `customer_id`, which is what the real dataset does: `customer_id`
+    identifies a customer *record* tied to a single order, while
+    `customer_unique_id` is the person. So a customer with three statuses here has
+    three physical records and three orders, and any query grouping by
+    `customer_id` would wrongly see three one-time buyers.
+    """
+    for customer_index, (unique_id, statuses) in enumerate(rows, start=1):
+        padded_unique_id = str(unique_id).ljust(32, "0")
+        for order_index, status in enumerate(statuses, start=1):
+            customer_id = f"u{customer_index:03d}{order_index:028d}"
+            order_id = f"o{customer_index:03d}{order_index:028d}"
+            session.add(
+                Customer(
+                    customer_id=customer_id,
+                    customer_unique_id=padded_unique_id,
+                )
+            )
+            session.add(
+                Order(
+                    order_id=order_id,
+                    customer_id=customer_id,
+                    order_status=status,
+                )
+            )
 
     session.commit()
 

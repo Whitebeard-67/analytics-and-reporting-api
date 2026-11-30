@@ -89,6 +89,115 @@ class MonthlyRevenuePoint(BaseModel):
         return _money(value)
 
 
+class RepeatCustomerResponse(BaseModel):
+    """Repeat-purchase summary of the customer base.
+
+    Customers are counted by `customers.customer_unique_id`, the column that
+    identifies one real person across orders; `customers.customer_id` is one row
+    per order and would make every buyer look like a new customer.
+
+    All order statuses count: an order the customer placed is an order, whether
+    it was delivered, canceled or still in flight. Empty database behaviour is
+    defined, not an error: all counts are `0` and the rate is `"0.00"`.
+    """
+
+    unique_customers: int = Field(
+        examples=[96096],
+        description="Distinct `customer_unique_id` values with at least one order.",
+    )
+    repeat_customers: int = Field(
+        examples=[2997],
+        description="Customers with two or more distinct orders.",
+    )
+    repeat_customer_rate_percent: Decimal = Field(
+        examples=["3.12"],
+        description="`repeat_customers / unique_customers * 100`, two decimal places.",
+    )
+    orders_from_repeat_customers: int = Field(
+        examples=[6342],
+        description="Every order (any status) belonging to a repeat customer.",
+    )
+    definition: str = Field(
+        default=(
+            "Distinct customers by customers.customer_unique_id with at least one "
+            "order; a repeat customer has two or more distinct orders. All order "
+            "statuses are counted."
+        ),
+        examples=[
+            "Distinct customers by customers.customer_unique_id with at least one "
+            "order; a repeat customer has two or more distinct orders. All order "
+            "statuses are counted."
+        ],
+    )
+    status_filter: str = Field(
+        default="none",
+        examples=["none"],
+        description="`none` means every order status is counted, not just delivered.",
+    )
+
+    @field_serializer("repeat_customer_rate_percent")
+    def _serialise_rate(self, value: Decimal) -> str:
+        return f"{value:.2f}"
+
+
+class ReviewScoreRow(BaseModel):
+    """One bucket of the review-score distribution."""
+
+    score: int = Field(examples=[5], description="Review score, 1 through 5.")
+    review_count: int = Field(
+        examples=[57328], description="Rows in `order_reviews` with this score."
+    )
+    percentage: Decimal = Field(
+        examples=["57.78"],
+        description="`review_count / total_reviews * 100`, two decimal places.",
+    )
+
+    @field_serializer("percentage")
+    def _serialise_percentage(self, value: Decimal) -> str:
+        return f"{value:.2f}"
+
+
+class ReviewDistributionResponse(BaseModel):
+    """Distribution of review scores across every row in `order_reviews`.
+
+    This counts review rows, not orders and not customers: a review id covering
+    several orders is one row per order in the table, and each is counted. No
+    order-status filter is applied, so a review on a canceled or undelivered
+    order is included exactly like a delivered one.
+
+    `scores` is always five rows, 1 through 5, in ascending order. A score with
+    no reviews is returned with `review_count: 0` and `"0.00"` rather than being
+    omitted, so a chart can plot the axis without filling gaps client-side.
+    Empty database behaviour is defined: `total_reviews: 0`,
+    `average_review_score: "0.00"` and five zero rows.
+    """
+
+    total_reviews: int = Field(
+        examples=[99224], description="Total rows in `order_reviews`."
+    )
+    average_review_score: Decimal = Field(
+        examples=["4.09"],
+        description="Mean `review_score` across review rows, two decimal places.",
+    )
+    scores: List[ReviewScoreRow]
+    definition: str = Field(
+        default=(
+            "Distribution of rows in order_reviews grouped by review_score, with no "
+            "order-status filter: every review row counts regardless of its order's "
+            "status. Percentages use total_reviews as the denominator."
+        ),
+        examples=[
+            "Distribution of rows in order_reviews grouped by review_score, with no "
+            "order-status filter: every review row counts regardless of its order's "
+            "status. Percentages use total_reviews as the denominator."
+        ],
+    )
+
+    @field_serializer("average_review_score")
+    def _serialise_average(self, value: Decimal) -> str:
+        return f"{value:.2f}"
+
+
 class CategoryRevenueRow(BaseModel):
     """One product category in the revenue-by-category breakdown.
 

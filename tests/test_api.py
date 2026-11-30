@@ -14,7 +14,13 @@ from sqlalchemy.orm import Session
 
 from app.db import get_session
 from app.main import app
-from tests.factories import seed_category_rows, seed_monthly_rows, seed_revenue_rows
+from tests.factories import (
+    seed_category_rows,
+    seed_customer_orders,
+    seed_monthly_rows,
+    seed_review_rows,
+    seed_revenue_rows,
+)
 
 
 def test_health_reports_database_ok(client: TestClient) -> None:
@@ -308,6 +314,167 @@ def test_total_revenue_matches_sum_of_categories(
         "30.75"
     )
     assert sum(row["order_items_counted"] for row in categories) == 3
+
+
+def test_review_distribution_endpoint_returns_documented_payload(
+    client: TestClient, session: Session
+) -> None:
+    seed_review_rows(session, [5, 4, 4])
+
+    response = client.get("/api/v1/analytics/reviews/distribution")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "total_reviews": 3,
+        "average_review_score": "4.33",
+        "scores": [
+            {"score": 1, "review_count": 0, "percentage": "0.00"},
+            {"score": 2, "review_count": 0, "percentage": "0.00"},
+            {"score": 3, "review_count": 0, "percentage": "0.00"},
+            {"score": 4, "review_count": 2, "percentage": "66.67"},
+            {"score": 5, "review_count": 1, "percentage": "33.33"},
+        ],
+        "definition": (
+            "Distribution of rows in order_reviews grouped by review_score, with no "
+            "order-status filter: every review row counts regardless of its order's "
+            "status. Percentages use total_reviews as the denominator."
+        ),
+    }
+
+
+def test_review_distribution_endpoint_on_empty_dataset(client: TestClient) -> None:
+    body = client.get("/api/v1/analytics/reviews/distribution").json()
+
+    assert body["total_reviews"] == 0
+    assert body["average_review_score"] == "0.00"
+    assert len(body["scores"]) == 5
+    assert [row["score"] for row in body["scores"]] == [1, 2, 3, 4, 5]
+    assert all(row["review_count"] == 0 for row in body["scores"])
+    assert all(row["percentage"] == "0.00" for row in body["scores"])
+
+
+def test_repeat_customers_openapi_example_matches_verified_value(
+    client: TestClient,
+) -> None:
+    """Docs must not drift from the live figure: 6342 orders, not the old 6240."""
+    schema = client.get("/openapi.json").json()
+    properties = schema["components"]["schemas"]["RepeatCustomerResponse"][
+        "properties"
+    ]
+
+    assert properties["orders_from_repeat_customers"]["examples"] == [6342]
+
+
+def test_review_distribution_does_not_change_existing_endpoints(
+    client: TestClient, session: Session
+) -> None:
+    seed_review_rows(session, [1, 5, 5])
+
+    review_body = client.get("/api/v1/analytics/reviews/distribution").json()
+
+    assert client.get("/api/v1/analytics/revenue").json()["total_revenue"] == (
+        "0.00"
+    )
+    assert client.get("/api/v1/analytics/revenue/delivered").json()[
+        "total_revenue"
+    ] == "0.00"
+    assert client.get("/api/v1/analytics/revenue/categories").json()["categories"] == []
+    assert client.get("/api/v1/analytics/revenue/monthly").json()["months"] == []
+    assert client.get("/api/v1/analytics/customers/repeat").json()[
+        "unique_customers"
+    ] == 3
+    assert review_body["total_reviews"] == 3
+
+
+def test_repeat_customers_endpoint_returns_documented_payload(
+    client: TestClient, session: Session
+) -> None:
+    seed_customer_orders(
+        session,
+        [
+            ("alice", ["delivered"]),
+            ("bob", ["delivered", "canceled"]),
+            ("carol", ["shipped"]),
+        ],
+    )
+
+    response = client.get("/api/v1/analytics/customers/repeat")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "unique_customers": 3,
+        "repeat_customers": 1,
+        "repeat_customer_rate_percent": "33.33",
+        "orders_from_repeat_customers": 2,
+        "definition": (
+            "Distinct customers by customers.customer_unique_id with at least one "
+            "order; a repeat customer has two or more distinct orders. All order "
+            "statuses are counted."
+        ),
+        "status_filter": "none",
+    }
+
+
+def test_repeat_customers_endpoint_counts_one_person_once(
+    client: TestClient, session: Session
+) -> None:
+    """Several `customer_id` records for one `customer_unique_id` are one person."""
+    seed_customer_orders(
+        session, [("alice", ["delivered", "shipped", "canceled"])]
+    )
+
+    body = client.get("/api/v1/analytics/customers/repeat").json()
+
+    assert body["unique_customers"] == 1
+    assert body["repeat_customers"] == 1
+    assert body["repeat_customer_rate_percent"] == "100.00"
+    assert body["orders_from_repeat_customers"] == 3
+
+
+def test_repeat_customers_endpoint_on_empty_dataset(client: TestClient) -> None:
+    response = client.get("/api/v1/analytics/customers/repeat")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["unique_customers"] == 0
+    assert body["repeat_customers"] == 0
+    assert body["repeat_customer_rate_percent"] == "0.00"
+    assert body["orders_from_repeat_customers"] == 0
+
+
+def test_repeat_customers_endpoint_does_not_narrow_revenue_metrics(
+    client: TestClient, session: Session
+) -> None:
+    """Seeding orders must not change the existing revenue endpoints."""
+    seed_customer_orders(session, [("alice", ["delivered", "shipped"])])
+
+    repeat_body = client.get("/api/v1/analytics/customers/repeat").json()
+    revenue = client.get("/api/v1/analytics/revenue").json()
+    delivered = client.get("/api/v1/analytics/revenue/delivered").json()
+    monthly = client.get("/api/v1/analytics/revenue/monthly").json()
+    categories = client.get("/api/v1/analytics/revenue/categories").json()
+
+    assert repeat_body["repeat_customers"] == 1
+    assert revenue["total_revenue"] == "0.00"
+    assert revenue["order_items_counted"] == 0
+    assert delivered["total_revenue"] == "0.00"
+    assert monthly["months"] == []
+    assert categories["categories"] == []
+
+
+def test_revenue_endpoints_unaffected_by_repeat_summary(
+    client: TestClient, session: Session
+) -> None:
+    seed_revenue_rows(session, prices=["10.50", "20.00", "0.25"])
+
+    repeat_body = client.get("/api/v1/analytics/customers/repeat").json()
+
+    assert repeat_body["unique_customers"] == 1
+    assert repeat_body["repeat_customers"] == 1
+    assert repeat_body["orders_from_repeat_customers"] == 3
+    assert client.get("/api/v1/analytics/revenue").json()["total_revenue"] == (
+        "30.75"
+    )
 
 
 def test_analytics_returns_503_when_database_is_unavailable() -> None:

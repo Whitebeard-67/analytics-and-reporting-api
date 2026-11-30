@@ -14,7 +14,13 @@ from typing import List, Optional
 from sqlalchemy.orm import Session
 
 from ..repositories import analytics as analytics_queries
-from ..repositories.analytics import CategoryRevenue, MonthlyRevenue, RevenueTotals
+from ..repositories.analytics import (
+    CategoryRevenue,
+    MonthlyRevenue,
+    RepeatCustomerSummary,
+    ReviewDistribution,
+    RevenueTotals,
+)
 
 
 class AnalyticsService:
@@ -33,6 +39,23 @@ class AnalyticsService:
         silently changing meaning later.
         """
         return analytics_queries.delivered_revenue(self._session)
+
+    def review_distribution(self) -> ReviewDistribution:
+        """Satisfaction: distribution of `order_reviews` rows across scores 1-5.
+
+        Counts review rows with no order-status filter, and always returns all
+        five buckets so a caller never has to infer a missing score.
+        """
+        return analytics_queries.review_distribution(self._session)
+
+    def repeat_customer_summary(self) -> RepeatCustomerSummary:
+        """Repeat-purchase behaviour, grouped by the real customer identity.
+
+        Uses `customers.customer_unique_id`, never `customer_id`: one person can
+        own several customer records and grouping by the per-order id would
+        report every buyer as a one-time customer.
+        """
+        return analytics_queries.repeat_customer_summary(self._session)
 
     def revenue_by_category(self, limit: int = 20) -> List[CategoryRevenue]:
         """Merchandise revenue per product category, all order statuses included.

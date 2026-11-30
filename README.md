@@ -297,6 +297,132 @@ What this includes and excludes:
 * **Deterministic order.** Revenue descending, then Portuguese name ascending
   to break ties, so repeated calls return identical ordering.
 
+### `GET /api/v1/analytics/customers/repeat`
+
+**Definition:** repeat-purchase behaviour of the customer base, grouped by
+`customers.customer_unique_id`. A customer has "repeated" once they have placed
+**two or more distinct orders**, in any order status.
+
+```json
+{
+  "unique_customers": 96096,
+  "repeat_customers": 2997,
+  "repeat_customer_rate_percent": "3.12",
+  "orders_from_repeat_customers": 6342,
+  "definition": "Distinct customers by customers.customer_unique_id with at least one order; a repeat customer has two or more distinct orders. All order statuses are counted.",
+  "status_filter": "none"
+}
+```
+
+Those are the verified values for the loaded dataset: `2997 / 96096 * 100 =
+3.1183…`, reported as `"3.12"`.
+
+The same figures in SQL:
+
+```sql
+SELECT COUNT(*)                                   AS unique_customers,
+       SUM(order_count >= 2)                      AS repeat_customers,
+       SUM(IF(order_count >= 2, order_count, 0))  AS orders_from_repeat,
+       ROUND(SUM(order_count >= 2) / COUNT(*) * 100, 2) AS rate
+FROM (
+  SELECT c.customer_unique_id, COUNT(DISTINCT o.order_id) AS order_count
+  FROM customers c JOIN orders o ON o.customer_id = c.customer_id
+  GROUP BY c.customer_unique_id
+) per;
+```
+
+What this includes and excludes:
+
+* **`customer_unique_id`, never `customer_id`.** `customer_id` is a customer
+  *record* tied to a single order; the same person ordering three times has
+  three of them. The dataset has `99441` customer rows for `99441` orders but
+  only `96096` distinct people, so grouping by `customer_id` would report
+  `99441` unique customers and `0` repeat customers — a 0% repeat rate that is
+  purely an artefact of the key. Every count here uses `customer_unique_id`.
+* **Two or more *distinct* orders.** Order counts come from
+  `COUNT(DISTINCT orders.order_id)` inside a per-customer subquery, so a join
+  that fans out cannot inflate a one-time buyer into a repeat customer.
+* **All order statuses.** An order is an order whether it was delivered,
+  canceled or still in flight; the payload makes that explicit with
+  `"status_filter": "none"`. This is not a delivered-only metric.
+* **All of a repeat customer's orders count.** `orders_from_repeat_customers`
+  is `6342`, not `2997` extra orders: it includes each repeat customer's first
+  order too. Of the `99441` orders in the dataset, `93099` belong to one-time
+  customers.
+* **Customers with no orders are excluded.** The inner join to `orders` means
+  `unique_customers` counts people with at least one order, which is what the
+  denominator of the rate needs.
+* **The percentage is `Decimal`, two decimals, half-up.** Arithmetic happens in
+  Python rather than SQL so MySQL and SQLite cannot disagree about integer
+  division or decimal places. It is serialised as the string `"3.12"`, so a
+  client cannot turn it into `3.1199999` by parsing a float.
+* **Empty database is defined:** all counts are `0` and the rate is `"0.00"` —
+  not `null`, not a division-by-zero error.
+
+### `GET /api/v1/analytics/reviews/distribution`
+
+**Definition:** the distribution of rows in `order_reviews` across scores 1–5,
+with **no order-status filter**. It counts review rows, not orders and not
+distinct orders.
+
+```json
+{
+  "total_reviews": 99224,
+  "average_review_score": "4.09",
+  "scores": [
+    {"score": 1, "review_count": 11424, "percentage": "11.51"},
+    {"score": 2, "review_count": 3151,  "percentage": "3.18"},
+    {"score": 3, "review_count": 8179,  "percentage": "8.24"},
+    {"score": 4, "review_count": 19142, "percentage": "19.29"},
+    {"score": 5, "review_count": 57328, "percentage": "57.78"}
+  ],
+  "definition": "Distribution of rows in order_reviews grouped by review_score, with no order-status filter: every review row counts regardless of its order's status. Percentages use total_reviews as the denominator."
+}
+```
+
+Those are the verified values for the loaded dataset. Reconciliation:
+`11424 + 3151 + 8179 + 19142 + 57328 = 99224` rows, and
+`405471 / 99224 = 4.0864…`, reported as `"4.09"` (half-up). The five percentages
+sum to `100.00`.
+
+SQL cross-check:
+
+```sql
+SELECT review_score, COUNT(*) AS review_count
+FROM order_reviews
+GROUP BY review_score
+ORDER BY review_score;
+```
+
+| score | review_count | percentage |
+|------:|-------------:|-----------:|
+| 1 | 11424 | 11.51 |
+| 2 | 3151  | 3.18  |
+| 3 | 8179  | 8.24  |
+| 4 | 19142 | 19.29 |
+| 5 | 57328 | 57.78 |
+| **total** | **99224** | **100.00** |
+
+What this includes and excludes:
+
+* **Review rows, not orders.** `order_reviews` is keyed by
+  `(review_id, order_id)` because one review id can cover several orders, so
+  every row is one review of one order and all of them count. A
+  `COUNT(DISTINCT order_id)` would undercount.
+* **No order-status filter.** This is not a delivered-only metric; a review left
+  on a canceled or undelivered order is a satisfaction signal like any other.
+  There is no join to `orders` at all, so nothing can narrow the denominator.
+* **Always five buckets, ascending.** A score with no reviews is returned with
+  `review_count: 0` and `"0.00"` instead of being dropped, so a chart can plot
+  the full axis without filling gaps client-side.
+* **`Decimal`, two decimals, half-up.** Percentages are
+  `review_count / total_reviews * 100`; the average is the mean score. Both are
+  computed in Python and serialised as strings, so no client ever sees
+  `4.0899999…`.
+* **Empty database is defined:** `total_reviews: 0`, `average_review_score:
+  "0.00"`, and five rows with zero counts and `"0.00"` — not `null`, not a
+  division-by-zero error.
+
 ## 6. Verification
 
 ```bash
@@ -310,6 +436,8 @@ curl -s http://127.0.0.1:8000/api/v1/analytics/revenue/delivered
 curl -s http://127.0.0.1:8000/api/v1/analytics/revenue/monthly
 curl -s "http://127.0.0.1:8000/api/v1/analytics/revenue/monthly?start_date=2018-01-01&end_date=2018-04-01"
 curl -s "http://127.0.0.1:8000/api/v1/analytics/revenue/categories?limit=100"
+curl -s http://127.0.0.1:8000/api/v1/analytics/customers/repeat
+curl -s http://127.0.0.1:8000/api/v1/analytics/reviews/distribution
 ```
 
 Cross-check the category breakdown in SQL (the query shown above); summing its
@@ -348,6 +476,8 @@ app/
   services/analytics.py     metric definitions
   api/routes/health.py      GET /health
   api/routes/analytics.py   GET /api/v1/analytics/revenue[/delivered|/monthly|/categories]
+  api/routes/customers.py   GET /api/v1/analytics/customers/repeat
+  api/routes/reviews.py     GET /api/v1/analytics/reviews/distribution
   errors.py                 outage vs. bug classification for SQLAlchemy errors
   main.py                   FastAPI app
 ingestion/                  CSV -> MySQL loader (unchanged by the API work)

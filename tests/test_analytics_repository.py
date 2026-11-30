@@ -9,14 +9,23 @@ from decimal import Decimal
 
 from sqlalchemy.orm import Session
 
+from app.models import Customer, Order, OrderReview
 from app.repositories.analytics import (
     UNCATEGORIZED_LABEL,
     delivered_revenue,
     monthly_revenue,
+    repeat_customer_summary,
+    review_distribution,
     revenue_by_category,
     total_revenue,
 )
-from tests.factories import seed_category_rows, seed_monthly_rows, seed_revenue_rows
+from tests.factories import (
+    seed_category_rows,
+    seed_customer_orders,
+    seed_monthly_rows,
+    seed_revenue_rows,
+    seed_review_rows,
+)
 
 
 def test_sums_every_order_item_price(session: Session) -> None:
@@ -161,6 +170,200 @@ def test_monthly_revenue_date_filter_is_inclusive_start_exclusive_end(
     assert [row.month for row in rows] == ["2018-02"]
     assert rows[0].total == Decimal("5.00")
     assert rows[0].item_count == 2
+
+
+def test_review_distribution_returns_all_five_buckets(session: Session) -> None:
+    seed_review_rows(session, [1, 2, 3, 4, 5])
+
+    distribution = review_distribution(session)
+
+    assert distribution.total_reviews == 5
+    assert [bucket.score for bucket in distribution.scores] == [1, 2, 3, 4, 5]
+    assert [bucket.review_count for bucket in distribution.scores] == [1, 1, 1, 1, 1]
+    assert [bucket.percentage for bucket in distribution.scores] == [
+        Decimal("20.00") for _ in range(5)
+    ]
+    assert distribution.average_review_score == Decimal("3.00")
+
+
+def test_review_distribution_missing_scores_are_zero(session: Session) -> None:
+    """Scores 2, 3 and 4 are absent from the data but must still be returned."""
+    seed_review_rows(session, [1, 5])
+
+    distribution = review_distribution(session)
+
+    by_score = {bucket.score: bucket for bucket in distribution.scores}
+    assert sorted(by_score) == [1, 2, 3, 4, 5]
+    assert by_score[2].review_count == 0
+    assert by_score[2].percentage == Decimal("0.00")
+    assert by_score[3].review_count == 0
+    assert by_score[4].review_count == 0
+    assert by_score[5].review_count == 1
+    assert by_score[5].percentage == Decimal("50.00")
+
+
+def test_review_distribution_rounds_to_two_decimals(session: Session) -> None:
+    """3 reviews: 66.667% and 33.333% become 66.67 and 33.33; mean 4.333 -> 4.33."""
+    seed_review_rows(session, [5, 4, 4])
+
+    distribution = review_distribution(session)
+
+    by_score = {bucket.score: bucket for bucket in distribution.scores}
+    assert by_score[4].percentage == Decimal("66.67")
+    assert by_score[5].percentage == Decimal("33.33")
+    assert isinstance(by_score[4].percentage, Decimal)
+    assert distribution.average_review_score == Decimal("4.33")
+    assert isinstance(distribution.average_review_score, Decimal)
+
+
+def test_review_distribution_counts_rows_not_distinct_orders(
+    session: Session,
+) -> None:
+    """Two review rows on one order are two reviews, not one."""
+    session.add(Customer(customer_id="c" * 32, customer_unique_id="c" * 32))
+    session.add(
+        Order(order_id="o" * 32, customer_id="c" * 32, order_status="delivered")
+    )
+    session.add(OrderReview(review_id="a" * 32, order_id="o" * 32, review_score=5))
+    session.add(OrderReview(review_id="b" * 32, order_id="o" * 32, review_score=3))
+    session.commit()
+
+    distribution = review_distribution(session)
+
+    assert distribution.total_reviews == 2
+    assert distribution.average_review_score == Decimal("4.00")
+
+
+def test_review_distribution_empty_dataset(session: Session) -> None:
+    distribution = review_distribution(session)
+
+    assert distribution.total_reviews == 0
+    assert distribution.average_review_score == Decimal("0.00")
+    assert [bucket.score for bucket in distribution.scores] == [1, 2, 3, 4, 5]
+    assert all(bucket.review_count == 0 for bucket in distribution.scores)
+    assert all(
+        bucket.percentage == Decimal("0.00") for bucket in distribution.scores
+    )
+
+
+def test_repeat_customers_groups_by_unique_id_not_customer_id(
+    session: Session,
+) -> None:
+    """Three `customer_id` records / orders for one person are one repeat customer."""
+    seed_customer_orders(
+        session, [("alice", ["delivered", "delivered", "shipped"])]
+    )
+
+    summary = repeat_customer_summary(session)
+
+    assert summary.unique_customers == 1
+    assert summary.repeat_customers == 1
+    assert summary.orders_from_repeat_customers == 3
+    assert summary.repeat_customer_rate_percent == Decimal("100.00")
+
+
+def test_repeat_customers_splits_one_time_from_repeat(session: Session) -> None:
+    seed_customer_orders(
+        session,
+        [
+            ("alice", ["delivered"]),  # one-time
+            ("bob", ["delivered", "canceled"]),  # repeat
+            ("carol", ["shipped", "delivered", "unavailable"]),  # repeat
+        ],
+    )
+
+    summary = repeat_customer_summary(session)
+
+    assert summary.unique_customers == 3
+    assert summary.repeat_customers == 2
+    assert summary.orders_from_repeat_customers == 5  # 2 + 3, first orders included
+    assert summary.repeat_customer_rate_percent == Decimal("66.67")
+
+
+def test_repeat_customer_rate_is_an_exact_two_decimal_decimal(
+    session: Session,
+) -> None:
+    """1 of 3 is 33.333...%: the response must be 33.33, not a float."""
+    seed_customer_orders(
+        session,
+        [
+            ("alice", ["delivered"]),
+            ("bob", ["delivered"]),
+            ("carol", ["delivered", "delivered"]),
+        ],
+    )
+
+    summary = repeat_customer_summary(session)
+
+    assert isinstance(summary.repeat_customer_rate_percent, Decimal)
+    assert summary.repeat_customer_rate_percent == Decimal("33.33")
+
+
+def test_repeat_customer_rate_keeps_trailing_zeros(session: Session) -> None:
+    """1 of 8 is exactly 12.5%: it must still be reported as 12.50."""
+    seed_customer_orders(
+        session,
+        [
+            ("c1", ["delivered"]),
+            ("c2", ["delivered"]),
+            ("c3", ["delivered"]),
+            ("c4", ["delivered"]),
+            ("c5", ["delivered"]),
+            ("c6", ["delivered"]),
+            ("c7", ["delivered"]),
+            ("c8", ["delivered", "delivered"]),
+        ],
+    )
+
+    summary = repeat_customer_summary(session)
+
+    assert summary.repeat_customer_rate_percent == Decimal("12.50")
+    assert f"{summary.repeat_customer_rate_percent:.2f}" == "12.50"
+
+
+def test_repeat_customers_counts_every_order_status(session: Session) -> None:
+    """A canceled and an unavailable order are still two orders placed."""
+    seed_customer_orders(session, [("alice", ["canceled", "unavailable"])])
+
+    summary = repeat_customer_summary(session)
+
+    assert summary.repeat_customers == 1
+    assert summary.orders_from_repeat_customers == 2
+    assert summary.repeat_customer_rate_percent == Decimal("100.00")
+
+
+def test_single_order_customers_are_never_repeat(session: Session) -> None:
+    seed_customer_orders(
+        session,
+        [("alice", ["delivered"]), ("bob", ["canceled"])],
+    )
+
+    summary = repeat_customer_summary(session)
+
+    assert summary.unique_customers == 2
+    assert summary.repeat_customers == 0
+    assert summary.orders_from_repeat_customers == 0
+    assert summary.repeat_customer_rate_percent == Decimal("0.00")
+
+
+def test_repeat_customers_empty_dataset_returns_zeroes(session: Session) -> None:
+    summary = repeat_customer_summary(session)
+
+    assert summary.unique_customers == 0
+    assert summary.repeat_customers == 0
+    assert summary.orders_from_repeat_customers == 0
+    assert summary.repeat_customer_rate_percent == Decimal("0.00")
+
+
+def test_repeat_customers_ignores_customers_without_orders(session: Session) -> None:
+    seed_customer_orders(session, [("alice", ["delivered", "delivered"])])
+    session.add(Customer(customer_id="z" * 32, customer_unique_id="z" * 32))
+    session.commit()
+
+    summary = repeat_customer_summary(session)
+
+    assert summary.unique_customers == 1
+    assert summary.repeat_customers == 1
 
 
 def test_category_revenue_sums_exact_decimals_and_sorts_by_revenue(
