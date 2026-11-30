@@ -11,7 +11,7 @@ from datetime import date, datetime, time
 from decimal import ROUND_HALF_UP, Decimal
 from typing import List, Optional
 
-from sqlalchemy import String, case, func, select
+from sqlalchemy import String, and_, case, func, select, text
 from sqlalchemy.orm import Session
 
 from ..models import (
@@ -55,6 +55,18 @@ class MonthlyRevenue:
     month: str  # `YYYY-MM`
     total: Decimal
     item_count: int
+
+
+@dataclass(frozen=True)
+class DeliverySummary:
+    delivered_orders: int
+    orders_with_delivery_duration: int
+    average_delivery_days: Decimal
+    orders_with_delivery_estimate: int
+    average_days_vs_estimate: Decimal
+    late_deliveries: int
+    on_time_or_early_deliveries: int
+    late_delivery_rate_percent: Decimal
 
 
 @dataclass(frozen=True)
@@ -182,6 +194,147 @@ def delivered_revenue(session: Session) -> RevenueTotals:
     )
     total, item_count = session.execute(statement).one()
     return RevenueTotals(total=Decimal(str(total)), item_count=int(item_count))
+
+
+def _elapsed_seconds(start, end, dialect_name: str):
+    """SQL expression for `end - start` in whole seconds, portable across engines.
+
+    This is the *only* dialect-specific piece of the delivery metric; every
+    average above it is plain `SUM`/`COUNT` arithmetic, so the two databases
+    cannot disagree about semantics.
+
+    * MySQL has `TIMESTAMPDIFF(SECOND, a, b)`, which returns an exact integer.
+    * SQLite has no `TIMESTAMPDIFF`; `julianday()` differences are days, so
+      multiplying by 86400 gives seconds.
+
+    Both return `NULL` when either timestamp is `NULL`, which is exactly the
+    "missing timestamp" signal the caller relies on. No `COALESCE` belongs here:
+    turning a missing timestamp into zero would invent a 0-day delivery.
+
+    Seconds are summed in SQL rather than averaged, because `AVG` returns a
+    float on SQLite. Dividing the exact total by `count * 86400` in Python keeps
+    every duration a `Decimal` end to end.
+    """
+    if dialect_name == "sqlite":
+        return (func.julianday(end) - func.julianday(start)) * 86400
+    return func.timestampdiff(text("SECOND"), start, end)
+
+
+def _average_days(total_seconds, count: int) -> Decimal:
+    """Convert summed seconds and a row count into average days, two decimals."""
+    if count == 0:
+        return Decimal("0.00")
+    return (
+        Decimal(str(total_seconds)) / (Decimal(count) * Decimal("86400"))
+    ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def delivery_summary(session: Session) -> DeliverySummary:
+    """Delivery performance for `delivered` orders only.
+
+    Timestamps are treated as nullable facts, not as zeros. `order_delivered_customer_date`
+    is NULL for 8 delivered orders in this dataset; those orders still count in
+    `delivered_orders` but are excluded from the duration average and from the
+    estimate comparison. Counting them as 0-day deliveries would drag the
+    average down and is the classic bug this metric has to avoid.
+
+    Two separate denominators, on purpose:
+
+    * duration metrics need purchase + actual-delivery timestamps;
+    * estimate metrics need those two **plus** the estimated date.
+
+    They happen to coincide here (96470 each) but they are not the same rule,
+    and a shared denominator would silently change if either column gained
+    nulls.
+
+    One aggregate statement: the conditional `SUM(CASE ...)` expressions count
+    eligible rows and total seconds at the same time. Pulling 96k delivered
+    orders into Python to average them would move ~10MB and turn a single scan
+    into a transfer.
+
+    `late_deliveries` and `on_time_or_early_deliveries` use `>` and `<=` on the
+    timestamps themselves, so they partition the estimate-eligible rows exactly
+    once; neither compares day-rounded values.
+
+    Because the estimate variance is `actual - estimate`, a negative average
+    means deliveries arrive early and a positive one means late.
+    """
+    dialect_name = session.get_bind().dialect.name
+
+    has_duration = and_(
+        Order.order_purchase_timestamp.isnot(None),
+        Order.order_delivered_customer_date.isnot(None),
+    )
+    has_estimate = and_(has_duration, Order.order_estimated_delivery_date.isnot(None))
+
+    delivery_seconds = _elapsed_seconds(
+        Order.order_purchase_timestamp,
+        Order.order_delivered_customer_date,
+        dialect_name,
+    )
+    estimate_seconds = _elapsed_seconds(
+        Order.order_estimated_delivery_date,
+        Order.order_delivered_customer_date,
+        dialect_name,
+    )
+
+    late = and_(
+        has_estimate,
+        Order.order_delivered_customer_date > Order.order_estimated_delivery_date,
+    )
+    on_time = and_(
+        has_estimate,
+        Order.order_delivered_customer_date <= Order.order_estimated_delivery_date,
+    )
+
+    statement = (
+        select(
+            func.count(),
+            func.coalesce(func.sum(case((has_duration, 1), else_=0)), 0),
+            func.coalesce(func.sum(case((has_duration, delivery_seconds), else_=0)), 0),
+            func.coalesce(func.sum(case((has_estimate, 1), else_=0)), 0),
+            func.coalesce(func.sum(case((has_estimate, estimate_seconds), else_=0)), 0),
+            func.coalesce(func.sum(case((late, 1), else_=0)), 0),
+            func.coalesce(func.sum(case((on_time, 1), else_=0)), 0),
+        )
+        .select_from(Order)
+        .where(Order.order_status == DELIVERED_STATUS)
+    )
+
+    (
+        delivered_orders,
+        duration_count,
+        duration_seconds_total,
+        estimate_count,
+        estimate_seconds_total,
+        late_count,
+        on_time_count,
+    ) = session.execute(statement).one()
+
+    estimate_count = int(estimate_count)
+    late_count = int(late_count)
+
+    if estimate_count == 0:
+        late_rate = Decimal("0.00")
+    else:
+        late_rate = (
+            Decimal(late_count) / Decimal(estimate_count) * Decimal(100)
+        ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+    return DeliverySummary(
+        delivered_orders=int(delivered_orders),
+        orders_with_delivery_duration=int(duration_count),
+        average_delivery_days=_average_days(
+            duration_seconds_total, int(duration_count)
+        ),
+        orders_with_delivery_estimate=estimate_count,
+        average_days_vs_estimate=_average_days(
+            estimate_seconds_total, estimate_count
+        ),
+        late_deliveries=late_count,
+        on_time_or_early_deliveries=int(on_time_count),
+        late_delivery_rate_percent=late_rate,
+    )
 
 
 def payment_methods(session: Session) -> PaymentMethodsSummary:

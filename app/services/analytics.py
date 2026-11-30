@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from ..repositories import analytics as analytics_queries
 from ..repositories.analytics import (
     CategoryRevenue,
+    DeliverySummary,
     MonthlyRevenue,
     PaymentMethodsSummary,
     RepeatCustomerSummary,
@@ -40,6 +41,14 @@ class AnalyticsService:
         silently changing meaning later.
         """
         return analytics_queries.delivered_revenue(self._session)
+
+    def delivery_summary(self) -> DeliverySummary:
+        """Delivery performance for delivered orders: durations and lateness.
+
+        Orders missing a timestamp are excluded from the affected denominator
+        rather than counted as a zero-day delivery.
+        """
+        return analytics_queries.delivery_summary(self._session)
 
     def payment_methods(self) -> PaymentMethodsSummary:
         """Payment-method usage and value from `order_payments` rows.

@@ -492,6 +492,72 @@ how the order ended, and joining orders would change the meaning of
   output stable.
 * **Empty database is defined:** zero totals and an empty `methods` list.
 
+### `GET /api/v1/analytics/delivery/summary`
+
+**Definition:** delivery performance for `order_status = 'delivered'` only.
+`average_delivery_days` is the mean elapsed time from purchase to actual
+customer delivery; `average_days_vs_estimate` is the mean of actual minus
+estimated delivery date, so **negative means early** and positive means late.
+
+```json
+{
+  "delivered_orders": 96478,
+  "orders_with_delivery_duration": 96470,
+  "average_delivery_days": "12.56",
+  "orders_with_delivery_estimate": 96470,
+  "average_days_vs_estimate": "-11.18",
+  "late_deliveries": 7826,
+  "on_time_or_early_deliveries": 88644,
+  "late_delivery_rate_percent": "8.11",
+  "definition": "Delivered orders only. average_delivery_days is the mean elapsed time from order_purchase_timestamp to order_delivered_customer_date over delivered orders with both timestamps; average_days_vs_estimate is the mean of order_delivered_customer_date minus order_estimated_delivery_date (negative = early) over delivered orders with both timestamps and an estimate. Orders missing a timestamp are excluded from the affected denominator, never counted as zero days.",
+  "status_filter": "delivered"
+}
+```
+
+SQL cross-check (seconds divided by 86,400 — the same basis the API uses):
+
+```sql
+SELECT COUNT(*) AS delivered_orders,
+       SUM(order_purchase_timestamp IS NOT NULL
+           AND order_delivered_customer_date IS NOT NULL) AS with_duration,
+       ROUND(AVG(TIMESTAMPDIFF(SECOND, order_purchase_timestamp,
+                               order_delivered_customer_date)) / 86400, 2) AS avg_delivery_days,
+       SUM(order_purchase_timestamp IS NOT NULL
+           AND order_delivered_customer_date IS NOT NULL
+           AND order_estimated_delivery_date IS NOT NULL) AS with_estimate,
+       ROUND(AVG(TIMESTAMPDIFF(SECOND, order_estimated_delivery_date,
+                               order_delivered_customer_date)) / 86400, 2) AS avg_days_vs_estimate,
+       SUM(order_delivered_customer_date > order_estimated_delivery_date) AS late,
+       SUM(order_delivered_customer_date <= order_estimated_delivery_date) AS on_time
+FROM orders
+WHERE order_status = 'delivered';
+```
+
+Reconciliation on the loaded dataset: `7826 + 88644 = 96470`, exactly
+`orders_with_delivery_estimate`, and `7826 / 96470 * 100 = 8.1123…` → `"8.11"`.
+Eight delivered orders have no `order_delivered_customer_date`; they appear in
+`delivered_orders` (`96478`) but not in either denominator (`96470`).
+
+Timestamp rules:
+
+* **Only delivered orders.** Every count and average is filtered on
+  `order_status = 'delivered'`.
+* **Missing timestamps are excluded, not zero.** The duration average needs both
+  purchase and actual-delivery timestamps; the estimate comparison needs those
+  two **plus** the estimated date. That is why the two denominators are
+  separate fields even when they happen to match.
+* **No day-rounded comparisons.** Lateness compares the timestamps themselves
+  (`>` vs `<=`), so an order delivered at 23:00 on the estimate date is on time
+  and one delivered the next morning is late.
+* **Database-side aggregation.** One aggregate statement computes the counts and
+  summed seconds; only the division into days happens in Python, as `Decimal`.
+  Nothing loads 96k rows to average them in memory.
+* **Dialect handling is isolated.** MySQL uses `TIMESTAMPDIFF(SECOND, …)`; SQLite
+  (tests) has no such function, so `julianday()` differences are scaled to
+  seconds in `_elapsed_seconds`. Nothing else in the metric is engine-specific.
+* **Empty database is defined:** zero counts and `"0.00"` for all three decimal
+  fields.
+
 ## 6. Verification
 
 ```bash
@@ -508,6 +574,7 @@ curl -s "http://127.0.0.1:8000/api/v1/analytics/revenue/categories?limit=100"
 curl -s http://127.0.0.1:8000/api/v1/analytics/customers/repeat
 curl -s http://127.0.0.1:8000/api/v1/analytics/reviews/distribution
 curl -s http://127.0.0.1:8000/api/v1/analytics/payments/methods
+curl -s http://127.0.0.1:8000/api/v1/analytics/delivery/summary
 ```
 
 Cross-check the category breakdown in SQL (the query shown above); summing its
@@ -549,6 +616,7 @@ app/
   api/routes/customers.py   GET /api/v1/analytics/customers/repeat
   api/routes/reviews.py     GET /api/v1/analytics/reviews/distribution
   api/routes/payments.py    GET /api/v1/analytics/payments/methods
+  api/routes/delivery.py    GET /api/v1/analytics/delivery/summary
   errors.py                 outage vs. bug classification for SQLAlchemy errors
   main.py                   FastAPI app
 ingestion/                  CSV -> MySQL loader (unchanged by the API work)

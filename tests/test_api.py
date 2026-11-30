@@ -17,6 +17,7 @@ from app.main import app
 from tests.factories import (
     seed_category_rows,
     seed_customer_orders,
+    seed_delivery_rows,
     seed_monthly_rows,
     seed_payment_rows,
     seed_review_rows,
@@ -315,6 +316,95 @@ def test_total_revenue_matches_sum_of_categories(
         "30.75"
     )
     assert sum(row["order_items_counted"] for row in categories) == 3
+
+
+DELIVERY_DEFINITION = (
+    "Delivered orders only. average_delivery_days is the mean elapsed time "
+    "from order_purchase_timestamp to order_delivered_customer_date over "
+    "delivered orders with both timestamps; average_days_vs_estimate is the "
+    "mean of order_delivered_customer_date minus "
+    "order_estimated_delivery_date (negative = early) over delivered orders "
+    "with both timestamps and an estimate. Orders missing a timestamp are "
+    "excluded from the affected denominator, never counted as zero days."
+)
+
+
+def test_delivery_summary_endpoint_returns_documented_payload(
+    client: TestClient, session: Session
+) -> None:
+    seed_delivery_rows(
+        session,
+        [
+            ("delivered", datetime(2018, 1, 1), datetime(2018, 1, 10), datetime(2018, 1, 15)),
+            ("delivered", datetime(2018, 1, 1), datetime(2018, 1, 10), datetime(2018, 1, 10)),
+            ("delivered", datetime(2018, 1, 1), datetime(2018, 1, 12), datetime(2018, 1, 10)),
+            ("canceled", datetime(2018, 1, 1), datetime(2018, 1, 30), datetime(2018, 1, 5)),
+        ],
+    )
+
+    response = client.get("/api/v1/analytics/delivery/summary")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "delivered_orders": 3,
+        "orders_with_delivery_duration": 3,
+        "average_delivery_days": "9.67",
+        "orders_with_delivery_estimate": 3,
+        "average_days_vs_estimate": "-1.00",
+        "late_deliveries": 1,
+        "on_time_or_early_deliveries": 2,
+        "late_delivery_rate_percent": "33.33",
+        "definition": DELIVERY_DEFINITION,
+        "status_filter": "delivered",
+    }
+
+
+def test_delivery_summary_endpoint_on_empty_dataset(client: TestClient) -> None:
+    response = client.get("/api/v1/analytics/delivery/summary")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "delivered_orders": 0,
+        "orders_with_delivery_duration": 0,
+        "average_delivery_days": "0.00",
+        "orders_with_delivery_estimate": 0,
+        "average_days_vs_estimate": "0.00",
+        "late_deliveries": 0,
+        "on_time_or_early_deliveries": 0,
+        "late_delivery_rate_percent": "0.00",
+        "definition": DELIVERY_DEFINITION,
+        "status_filter": "delivered",
+    }
+
+
+def test_delivery_summary_endpoint_preserves_existing_endpoints(
+    client: TestClient, session: Session
+) -> None:
+    seed_delivery_rows(
+        session,
+        [("delivered", datetime(2018, 1, 1), datetime(2018, 1, 4), datetime(2018, 1, 5))],
+    )
+
+    summary = client.get("/api/v1/analytics/delivery/summary").json()
+
+    assert summary["delivered_orders"] == 1
+    assert client.get("/api/v1/analytics/revenue").json()["total_revenue"] == (
+        "0.00"
+    )
+    assert client.get("/api/v1/analytics/revenue/delivered").json()[
+        "total_revenue"
+    ] == "0.00"
+    assert client.get("/api/v1/analytics/revenue/categories").json()["categories"] == []
+    assert client.get("/api/v1/analytics/revenue/monthly").json()["months"] == []
+    assert client.get("/api/v1/analytics/customers/repeat").json()[
+        "repeat_customers"
+    ] == 0
+    assert client.get("/api/v1/analytics/reviews/distribution").json()[
+        "total_reviews"
+    ] == 0
+    assert client.get("/api/v1/analytics/payments/methods").json()[
+        "total_payment_records"
+    ] == 0
 
 
 def test_payment_methods_endpoint_returns_documented_payload(

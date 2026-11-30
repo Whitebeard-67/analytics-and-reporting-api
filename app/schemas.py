@@ -140,6 +140,97 @@ class RepeatCustomerResponse(BaseModel):
         return f"{value:.2f}"
 
 
+class DeliverySummaryResponse(BaseModel):
+    """Delivery performance, restricted to `order_status = 'delivered'`.
+
+    Timestamps are nullable facts, not zeros: a delivered order without an
+    actual-delivery timestamp counts in `delivered_orders` but not in
+    `orders_with_delivery_duration`, and one without an estimated date is also
+    excluded from `orders_with_delivery_estimate`. That is why there are two
+    denominators.
+
+    `average_days_vs_estimate` is `actual - estimated`: negative means early on
+    average, positive means late. `average_delivery_days` is measured from
+    purchase to actual customer delivery. Both are elapsed days, not calendar
+    dates, and both are exact two-decimal strings.
+
+    Empty database behaviour: every count is `0` and every decimal is `"0.00"`.
+    """
+
+    delivered_orders: int = Field(
+        examples=[96478], description="Orders with `order_status = 'delivered'`."
+    )
+    orders_with_delivery_duration: int = Field(
+        examples=[96470],
+        description=(
+            "Delivered orders with both purchase and actual-delivery timestamps."
+        ),
+    )
+    average_delivery_days: Decimal = Field(
+        examples=["12.56"],
+        description="Mean days from purchase to actual customer delivery.",
+    )
+    orders_with_delivery_estimate: int = Field(
+        examples=[96470],
+        description=(
+            "Delivered orders with purchase, actual-delivery and estimated dates."
+        ),
+    )
+    average_days_vs_estimate: Decimal = Field(
+        examples=["-11.18"],
+        description=(
+            "Mean actual minus estimated days; negative is early, positive is late."
+        ),
+    )
+    late_deliveries: int = Field(
+        examples=[7826],
+        description="Eligible delivered orders delivered after the estimate.",
+    )
+    on_time_or_early_deliveries: int = Field(
+        examples=[88644],
+        description="Eligible delivered orders delivered on or before the estimate.",
+    )
+    late_delivery_rate_percent: Decimal = Field(
+        examples=["8.11"],
+        description=(
+            "`late_deliveries / orders_with_delivery_estimate * 100`, two decimals."
+        ),
+    )
+    definition: str = Field(
+        default=(
+            "Delivered orders only. average_delivery_days is the mean elapsed time "
+            "from order_purchase_timestamp to order_delivered_customer_date over "
+            "delivered orders with both timestamps; average_days_vs_estimate is the "
+            "mean of order_delivered_customer_date minus "
+            "order_estimated_delivery_date (negative = early) over delivered orders "
+            "with both timestamps and an estimate. Orders missing a timestamp are "
+            "excluded from the affected denominator, never counted as zero days."
+        ),
+        examples=[
+            "Delivered orders only. average_delivery_days is the mean elapsed time "
+            "from order_purchase_timestamp to order_delivered_customer_date over "
+            "delivered orders with both timestamps; average_days_vs_estimate is the "
+            "mean of order_delivered_customer_date minus "
+            "order_estimated_delivery_date (negative = early) over delivered orders "
+            "with both timestamps and an estimate. Orders missing a timestamp are "
+            "excluded from the affected denominator, never counted as zero days."
+        ],
+    )
+    status_filter: str = Field(
+        default="delivered",
+        examples=["delivered"],
+        description="Fixed to `delivered`: no other status contributes.",
+    )
+
+    @field_serializer(
+        "average_delivery_days",
+        "average_days_vs_estimate",
+        "late_delivery_rate_percent",
+    )
+    def _serialise_decimals(self, value: Decimal) -> str:
+        return f"{value:.2f}"
+
+
 class PaymentMethodRow(BaseModel):
     """One `payment_type` in the payment-method breakdown."""
 

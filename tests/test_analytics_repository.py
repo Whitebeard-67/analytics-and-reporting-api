@@ -13,6 +13,7 @@ from app.models import Customer, Order, OrderReview
 from app.repositories.analytics import (
     UNCATEGORIZED_LABEL,
     delivered_revenue,
+    delivery_summary,
     monthly_revenue,
     payment_methods,
     repeat_customer_summary,
@@ -23,6 +24,7 @@ from app.repositories.analytics import (
 from tests.factories import (
     seed_category_rows,
     seed_customer_orders,
+    seed_delivery_rows,
     seed_monthly_rows,
     seed_payment_rows,
     seed_revenue_rows,
@@ -172,6 +174,113 @@ def test_monthly_revenue_date_filter_is_inclusive_start_exclusive_end(
     assert [row.month for row in rows] == ["2018-02"]
     assert rows[0].total == Decimal("5.00")
     assert rows[0].item_count == 2
+
+
+def test_delivery_summary_considers_delivered_orders_only(session: Session) -> None:
+    seed_delivery_rows(
+        session,
+        [
+            ("delivered", datetime(2018, 1, 1), datetime(2018, 1, 11), datetime(2018, 1, 15)),
+            ("canceled", datetime(2018, 1, 1), datetime(2018, 1, 21), datetime(2018, 1, 10)),
+            ("shipped", datetime(2018, 1, 1), datetime(2018, 1, 31), datetime(2018, 1, 10)),
+        ],
+    )
+
+    summary = delivery_summary(session)
+
+    assert summary.delivered_orders == 1
+    assert summary.orders_with_delivery_duration == 1
+    assert summary.average_delivery_days == Decimal("10.00")
+    assert summary.orders_with_delivery_estimate == 1
+    assert summary.average_days_vs_estimate == Decimal("-4.00")
+    assert summary.late_deliveries == 0
+    assert summary.on_time_or_early_deliveries == 1
+    assert summary.late_delivery_rate_percent == Decimal("0.00")
+
+
+def test_delivery_summary_excludes_missing_timestamps_from_denominators(
+    session: Session,
+) -> None:
+    """A missing timestamp is not a zero-day delivery; it leaves that denominator."""
+    seed_delivery_rows(
+        session,
+        [
+            ("delivered", datetime(2018, 1, 1), None, datetime(2018, 1, 5)),
+            ("delivered", datetime(2018, 1, 1), datetime(2018, 1, 3), None),
+            ("delivered", None, datetime(2018, 1, 3), datetime(2018, 1, 5)),
+        ],
+    )
+
+    summary = delivery_summary(session)
+
+    assert summary.delivered_orders == 3
+    assert summary.orders_with_delivery_duration == 1
+    assert summary.average_delivery_days == Decimal("2.00")
+    assert summary.orders_with_delivery_estimate == 0
+    assert summary.average_days_vs_estimate == Decimal("0.00")
+    assert summary.late_deliveries == 0
+    assert summary.on_time_or_early_deliveries == 0
+    assert summary.late_delivery_rate_percent == Decimal("0.00")
+
+
+def test_delivery_summary_counts_early_on_time_and_late(session: Session) -> None:
+    seed_delivery_rows(
+        session,
+        [
+            ("delivered", datetime(2018, 1, 1), datetime(2018, 1, 10), datetime(2018, 1, 15)),
+            ("delivered", datetime(2018, 1, 1), datetime(2018, 1, 10), datetime(2018, 1, 10)),
+            ("delivered", datetime(2018, 1, 1), datetime(2018, 1, 12), datetime(2018, 1, 10)),
+        ],
+    )
+
+    summary = delivery_summary(session)
+
+    # Durations 9, 9, 11 days -> 9.666... -> 9.67; variance (-5 + 0 + 2) / 3 = -1.
+    assert summary.average_delivery_days == Decimal("9.67")
+    assert summary.average_days_vs_estimate == Decimal("-1.00")
+    assert summary.late_deliveries == 1
+    assert summary.on_time_or_early_deliveries == 2
+    assert summary.late_delivery_rate_percent == Decimal("33.33")
+    assert summary.late_deliveries + summary.on_time_or_early_deliveries == (
+        summary.orders_with_delivery_estimate
+    )
+
+
+def test_delivery_summary_rounds_durations_and_variance(session: Session) -> None:
+    """56 hours is 2.333... days and 8 hours is 0.333... days."""
+    seed_delivery_rows(
+        session,
+        [
+            (
+                "delivered",
+                datetime(2018, 1, 1, 0, 0),
+                datetime(2018, 1, 3, 8, 0),
+                datetime(2018, 1, 3, 0, 0),
+            )
+        ],
+    )
+
+    summary = delivery_summary(session)
+
+    assert summary.average_delivery_days == Decimal("2.33")
+    assert summary.average_days_vs_estimate == Decimal("0.33")
+    assert summary.late_deliveries == 1
+    assert summary.late_delivery_rate_percent == Decimal("100.00")
+    assert isinstance(summary.average_delivery_days, Decimal)
+    assert isinstance(summary.average_days_vs_estimate, Decimal)
+
+
+def test_delivery_summary_empty_dataset(session: Session) -> None:
+    summary = delivery_summary(session)
+
+    assert summary.delivered_orders == 0
+    assert summary.orders_with_delivery_duration == 0
+    assert summary.average_delivery_days == Decimal("0.00")
+    assert summary.orders_with_delivery_estimate == 0
+    assert summary.average_days_vs_estimate == Decimal("0.00")
+    assert summary.late_deliveries == 0
+    assert summary.on_time_or_early_deliveries == 0
+    assert summary.late_delivery_rate_percent == Decimal("0.00")
 
 
 def test_payment_methods_groups_types_with_orders_and_values(

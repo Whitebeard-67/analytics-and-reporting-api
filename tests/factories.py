@@ -57,6 +57,37 @@ def seed_revenue_rows(
     session.commit()
 
 
+def seed_delivery_rows(
+    session: Session,
+    rows: Sequence[Tuple[str, Optional[datetime], Optional[datetime], Optional[datetime]]],
+) -> None:
+    """Insert orders for delivery tests.
+
+    `rows` is `(order_status, purchase, delivered_customer_date, estimated_date)`,
+    with `None` for a missing timestamp. Missing timestamps are the point of the
+    metric, so the factory must be able to express them rather than defaulting to
+    a value.
+    """
+    for index, (status, purchase, delivered, estimated) in enumerate(rows, start=1):
+        customer_id = f"d{index:031d}"
+        order_id = f"w{index:031d}"
+        session.add(
+            Customer(customer_id=customer_id, customer_unique_id=customer_id)
+        )
+        session.add(
+            Order(
+                order_id=order_id,
+                customer_id=customer_id,
+                order_status=status,
+                order_purchase_timestamp=purchase,
+                order_delivered_customer_date=delivered,
+                order_estimated_delivery_date=estimated,
+            )
+        )
+
+    session.commit()
+
+
 def seed_payment_rows(
     session: Session,
     rows: Sequence[Tuple[str, str, int, str]],
