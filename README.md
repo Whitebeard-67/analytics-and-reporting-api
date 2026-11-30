@@ -632,6 +632,57 @@ What this includes and excludes:
   `total_revenue / units_sold` computed in Python from the exact summed decimal.
 * **Empty database is defined:** an empty `products` list.
 
+### `GET /api/v1/analytics/orders/summary`
+
+**Definition:** all-status merchandise value from `order_items`, freight
+excluded. The denominator is orders represented in `order_items`
+(`COUNT(DISTINCT order_id)`): an order with multiple item rows counts **once**,
+and orders with no items never enter it. No order-status filter.
+
+```json
+{
+  "orders_with_items": 98666,
+  "order_items_counted": 112650,
+  "total_merchandise_revenue": "13591643.70",
+  "average_order_value": "137.75",
+  "average_items_per_order": "1.14",
+  "definition": "All-status merchandise value from order_items: SUM(price) with freight excluded. The denominator is orders represented in order_items (COUNT(DISTINCT order_id)); an order with multiple item rows counts once for average order value. No order-status filter is applied.",
+  "status_filter": "none"
+}
+```
+
+SQL cross-check:
+
+```sql
+SELECT COUNT(DISTINCT order_id) AS orders_with_items,
+       COUNT(*)                 AS order_items_counted,
+       SUM(price)               AS total_merchandise_revenue,
+       ROUND(SUM(price) / COUNT(DISTINCT order_id), 2) AS average_order_value,
+       ROUND(COUNT(*) / COUNT(DISTINCT order_id), 2)   AS average_items_per_order
+FROM order_items;
+```
+
+Reconciliation on the loaded dataset: `total_merchandise_revenue` is
+`13591643.70`, identical to `/revenue`; `13591643.70 / 98666 = 137.7543…` →
+`"137.75"`; `112650 / 98666 = 1.1417…` → `"1.14"`. Freight across the table is
+`2251909.54` and is deliberately absent from these numbers.
+
+What this includes and excludes:
+
+* **All order statuses.** `orders` is not joined at all, so canceled, shipped
+  and unavailable orders contribute exactly like delivered ones.
+* **Merchandise only.** `SUM(order_items.price)`; freight is excluded, which is
+  what makes the total match `/revenue`.
+* **Distinct-order denominator.** `COUNT(DISTINCT order_id)` counts an order
+  once no matter how many item rows it has; `order_items_counted` still reports
+  the raw row count, so both questions are answered without conflating them.
+* **Only orders with items.** The denominator comes from `order_items`, so an
+  order with no items cannot lower the average. There are `99441` orders in the
+  dataset but `98666` with items.
+* **`Decimal`, two decimals, half-up.** Both averages are divided in Python from
+  exact values, so MySQL and SQLite round identically.
+* **Empty database is defined:** zero counts and `"0.00"` for both averages.
+
 ## 6. Verification
 
 ```bash
@@ -650,6 +701,7 @@ curl -s http://127.0.0.1:8000/api/v1/analytics/reviews/distribution
 curl -s http://127.0.0.1:8000/api/v1/analytics/payments/methods
 curl -s http://127.0.0.1:8000/api/v1/analytics/delivery/summary
 curl -s "http://127.0.0.1:8000/api/v1/analytics/products/top?limit=20"
+curl -s http://127.0.0.1:8000/api/v1/analytics/orders/summary
 ```
 
 Cross-check the category breakdown in SQL (the query shown above); summing its
@@ -693,6 +745,7 @@ app/
   api/routes/payments.py    GET /api/v1/analytics/payments/methods
   api/routes/delivery.py    GET /api/v1/analytics/delivery/summary
   api/routes/products.py    GET /api/v1/analytics/products/top
+  api/routes/orders.py      GET /api/v1/analytics/orders/summary
   errors.py                 outage vs. bug classification for SQLAlchemy errors
   main.py                   FastAPI app
 ingestion/                  CSV -> MySQL loader (unchanged by the API work)

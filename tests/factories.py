@@ -57,6 +57,59 @@ def seed_revenue_rows(
     session.commit()
 
 
+def seed_order_item_rows(
+    session: Session,
+    rows: Sequence[Tuple[str, str, str, str]],
+) -> None:
+    """Insert order items grouped into orders.
+
+    `rows` is `(order_key, product_key, price, freight)`. Rows sharing an
+    `order_key` land on the same order with ascending `order_item_id`, so a test
+    can express "this order has three items". Product keys are per-order unique
+    only by convention here: the metrics under test read `order_items` alone, so
+    product identity does not need to be distinct.
+    """
+    session.add(Customer(customer_id=CUSTOMER_ID, customer_unique_id="u" * 32))
+    session.add(Seller(seller_id=SELLER_ID))
+
+    order_ids = {}
+    sequences = {}
+    products = {}
+
+    for order_key, product_key, price, freight in rows:
+        if order_key not in order_ids:
+            index = len(order_ids) + 1
+            order_id = f"v{index:031d}"
+            session.add(
+                Order(
+                    order_id=order_id,
+                    customer_id=CUSTOMER_ID,
+                    order_status="delivered",
+                )
+            )
+            order_ids[order_key] = order_id
+            sequences[order_key] = 0
+
+        if product_key not in products:
+            product_id = f"o{len(products) + 1:031d}"
+            session.add(Product(product_id=product_id))
+            products[product_key] = product_id
+
+        sequences[order_key] += 1
+        session.add(
+            OrderItem(
+                order_id=order_ids[order_key],
+                order_item_id=sequences[order_key],
+                product_id=products[product_key],
+                seller_id=SELLER_ID,
+                price=Decimal(price),
+                freight_value=Decimal(freight),
+            )
+        )
+
+    session.commit()
+
+
 def seed_product_rows(
     session: Session,
     rows: Sequence[Tuple[str, Optional[str], Optional[str], str]],

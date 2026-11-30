@@ -16,6 +16,7 @@ from .api.routes import (
     customers,
     delivery,
     health,
+    orders,
     payments,
     products,
     reviews,
@@ -68,3 +69,4 @@ app.include_router(reviews.router, prefix="/api/v1/analytics")
 app.include_router(payments.router, prefix="/api/v1/analytics")
 app.include_router(delivery.router, prefix="/api/v1/analytics")
 app.include_router(products.router, prefix="/api/v1/analytics")
+app.include_router(orders.router, prefix="/api/v1/analytics")

@@ -19,6 +19,7 @@ from tests.factories import (
     seed_customer_orders,
     seed_delivery_rows,
     seed_monthly_rows,
+    seed_order_item_rows,
     seed_payment_rows,
     seed_product_rows,
     seed_review_rows,
@@ -317,6 +318,86 @@ def test_total_revenue_matches_sum_of_categories(
         "30.75"
     )
     assert sum(row["order_items_counted"] for row in categories) == 3
+
+
+ORDER_SUMMARY_DEFINITION = (
+    "All-status merchandise value from order_items: SUM(price) with freight "
+    "excluded. The denominator is orders represented in order_items "
+    "(COUNT(DISTINCT order_id)); an order with multiple item rows counts "
+    "once for average order value. No order-status filter is applied."
+)
+
+
+def test_order_summary_endpoint_returns_documented_payload(
+    client: TestClient, session: Session
+) -> None:
+    seed_order_item_rows(
+        session,
+        [
+            ("a", "p1", "10.00", "2.00"),
+            ("a", "p2", "20.00", "3.00"),
+            ("b", "p1", "30.00", "1.00"),
+        ],
+    )
+
+    response = client.get("/api/v1/analytics/orders/summary")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "orders_with_items": 2,
+        "order_items_counted": 3,
+        "total_merchandise_revenue": "60.00",
+        "average_order_value": "30.00",
+        "average_items_per_order": "1.50",
+        "definition": ORDER_SUMMARY_DEFINITION,
+        "status_filter": "none",
+    }
+
+
+def test_order_summary_endpoint_on_empty_dataset(client: TestClient) -> None:
+    response = client.get("/api/v1/analytics/orders/summary")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "orders_with_items": 0,
+        "order_items_counted": 0,
+        "total_merchandise_revenue": "0.00",
+        "average_order_value": "0.00",
+        "average_items_per_order": "0.00",
+        "definition": ORDER_SUMMARY_DEFINITION,
+        "status_filter": "none",
+    }
+
+
+def test_order_summary_endpoint_preserves_existing_endpoints(
+    client: TestClient, session: Session
+) -> None:
+    seed_order_item_rows(
+        session,
+        [("a", "p1", "10.00", "0.00"), ("a", "p2", "5.00", "0.00")],
+    )
+
+    summary = client.get("/api/v1/analytics/orders/summary").json()
+
+    assert summary["orders_with_items"] == 1
+    assert client.get("/api/v1/analytics/revenue").json()["total_revenue"] == (
+        "15.00"
+    )
+    assert client.get("/api/v1/analytics/revenue").json()[
+        "order_items_counted"
+    ] == 2
+    assert client.get("/api/v1/analytics/revenue/delivered").json()[
+        "total_revenue"
+    ] == "15.00"
+    assert client.get("/api/v1/analytics/products/top").json()["products"][0][
+        "units_sold"
+    ] == 1
+    assert client.get("/api/v1/analytics/reviews/distribution").json()[
+        "total_reviews"
+    ] == 0
+    assert client.get("/api/v1/analytics/payments/methods").json()[
+        "total_payment_records"
+    ] == 0
 
 
 PRODUCTS_DEFINITION = (

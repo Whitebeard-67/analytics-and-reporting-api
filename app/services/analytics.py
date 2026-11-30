@@ -18,6 +18,7 @@ from ..repositories.analytics import (
     CategoryRevenue,
     DeliverySummary,
     MonthlyRevenue,
+    OrderSummary,
     PaymentMethodsSummary,
     RepeatCustomerSummary,
     ReviewDistribution,
@@ -42,6 +43,14 @@ class AnalyticsService:
         silently changing meaning later.
         """
         return analytics_queries.delivered_revenue(self._session)
+
+    def order_summary(self) -> OrderSummary:
+        """Average order value: all-status merchandise value per order with items.
+
+        Freight is excluded, and an order with several item rows counts once in
+        the denominator.
+        """
+        return analytics_queries.order_summary(self._session)
 
     def top_products(self, limit: int = 20) -> List[TopProduct]:
         """Best-selling products by units sold, with merchandise revenue.

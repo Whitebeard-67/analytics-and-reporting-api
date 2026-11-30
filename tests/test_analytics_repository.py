@@ -15,6 +15,7 @@ from app.repositories.analytics import (
     delivered_revenue,
     delivery_summary,
     monthly_revenue,
+    order_summary,
     payment_methods,
     repeat_customer_summary,
     review_distribution,
@@ -27,6 +28,7 @@ from tests.factories import (
     seed_customer_orders,
     seed_delivery_rows,
     seed_monthly_rows,
+    seed_order_item_rows,
     seed_payment_rows,
     seed_product_rows,
     seed_revenue_rows,
@@ -176,6 +178,90 @@ def test_monthly_revenue_date_filter_is_inclusive_start_exclusive_end(
     assert [row.month for row in rows] == ["2018-02"]
     assert rows[0].total == Decimal("5.00")
     assert rows[0].item_count == 2
+
+
+def test_order_summary_counts_a_multi_item_order_once(session: Session) -> None:
+    """Three items on one order are one order for average-order-value purposes."""
+    seed_order_item_rows(
+        session,
+        [
+            ("a", "p1", "10.00", "3.00"),
+            ("a", "p2", "20.00", "4.00"),
+            ("a", "p3", "30.00", "5.00"),
+            ("b", "p1", "10.00", "0.00"),
+        ],
+    )
+
+    summary = order_summary(session)
+
+    assert summary.orders_with_items == 2
+    assert summary.order_items_counted == 4
+    assert summary.total_merchandise_revenue == Decimal("70.00")
+    assert summary.average_order_value == Decimal("35.00")
+    assert summary.average_items_per_order == Decimal("2.00")
+
+
+def test_order_summary_averages_across_orders_with_different_totals(
+    session: Session,
+) -> None:
+    seed_order_item_rows(
+        session,
+        [
+            ("a", "p1", "10.00", "0.00"),
+            ("b", "p1", "20.00", "0.00"),
+            ("b", "p2", "10.00", "0.00"),
+        ],
+    )
+
+    summary = order_summary(session)
+
+    assert summary.orders_with_items == 2
+    assert summary.total_merchandise_revenue == Decimal("40.00")
+    assert summary.average_order_value == Decimal("20.00")
+    assert summary.average_items_per_order == Decimal("1.50")
+
+
+def test_order_summary_rounds_both_averages(session: Session) -> None:
+    """30.01 / 3 = 10.003… -> 10.00 and 4 / 3 = 1.333… -> 1.33."""
+    seed_order_item_rows(
+        session,
+        [
+            ("a", "p1", "10.00", "0.00"),
+            ("b", "p1", "10.00", "0.00"),
+            ("c", "p1", "5.00", "0.00"),
+            ("c", "p2", "5.01", "0.00"),
+        ],
+    )
+
+    summary = order_summary(session)
+
+    assert summary.total_merchandise_revenue == Decimal("30.01")
+    assert summary.average_order_value == Decimal("10.00")
+    assert summary.average_items_per_order == Decimal("1.33")
+    assert isinstance(summary.average_order_value, Decimal)
+    assert isinstance(summary.average_items_per_order, Decimal)
+
+
+def test_order_summary_excludes_freight(session: Session) -> None:
+    seed_order_item_rows(
+        session,
+        [("a", "p1", "10.00", "99.99"), ("a", "p2", "5.00", "0.01")],
+    )
+
+    summary = order_summary(session)
+
+    assert summary.total_merchandise_revenue == Decimal("15.00")
+    assert summary.average_order_value == Decimal("15.00")
+
+
+def test_order_summary_empty_dataset(session: Session) -> None:
+    summary = order_summary(session)
+
+    assert summary.orders_with_items == 0
+    assert summary.order_items_counted == 0
+    assert summary.total_merchandise_revenue == Decimal("0.00")
+    assert summary.average_order_value == Decimal("0.00")
+    assert summary.average_items_per_order == Decimal("0.00")
 
 
 def test_top_products_counts_multiple_items_of_one_product(

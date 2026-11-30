@@ -58,6 +58,15 @@ class MonthlyRevenue:
 
 
 @dataclass(frozen=True)
+class OrderSummary:
+    orders_with_items: int
+    order_items_counted: int
+    total_merchandise_revenue: Decimal
+    average_order_value: Decimal
+    average_items_per_order: Decimal
+
+
+@dataclass(frozen=True)
 class TopProduct:
     """One product's sales volume and merchandise revenue.
 
@@ -269,6 +278,62 @@ def _average_days(total_seconds, count: int) -> Decimal:
     return (
         Decimal(str(total_seconds)) / (Decimal(count) * Decimal("86400"))
     ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def order_summary(session: Session) -> OrderSummary:
+    """Merchandise value per order, across every order status.
+
+    Reads `order_items` alone. `orders` is deliberately **not** joined for two
+    reasons: the endpoint includes every status, so no join is needed to filter
+    one out; and the denominator must be "orders represented in `order_items`",
+    not "orders in the dataset". Orders with no items exist in `orders` and would
+    silently lower the average if they were counted.
+
+    `orders_with_items` uses `COUNT(DISTINCT order_id)` because one order can
+    have several item rows: an order with three items is **one** order for
+    average-order-value purposes. `order_items_counted` is the raw row count, so
+    the two figures answer different questions and both are returned.
+
+    Freight is excluded: only `price` is summed, which keeps this consistent with
+    `/revenue` and with `/products/top`. `total_merchandise_revenue` is therefore
+    the same number `/revenue` reports.
+
+    Both averages are computed in Python from exact values — money is a
+    `Decimal` sum and the denominator is an integer — and quantised half-up.
+    MySQL's division would return a decimal with an engine-chosen scale, and
+    SQLite's would return a float.
+
+    The zero-order case returns `0.00` rather than dividing by zero.
+    """
+    statement = select(
+        func.count(func.distinct(OrderItem.order_id)),
+        func.count(),
+        func.coalesce(func.sum(OrderItem.price), 0),
+    )
+    orders_with_items, item_count, total = session.execute(statement).one()
+
+    orders_with_items = int(orders_with_items)
+    item_count = int(item_count)
+    total = Decimal(str(total)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+    if orders_with_items == 0:
+        average_order_value = Decimal("0.00")
+        average_items_per_order = Decimal("0.00")
+    else:
+        average_order_value = (
+            total / Decimal(orders_with_items)
+        ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        average_items_per_order = (
+            Decimal(item_count) / Decimal(orders_with_items)
+        ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+    return OrderSummary(
+        orders_with_items=orders_with_items,
+        order_items_counted=item_count,
+        total_merchandise_revenue=total,
+        average_order_value=average_order_value,
+        average_items_per_order=average_items_per_order,
+    )
 
 
 def top_products(session: Session, limit: int = 20) -> List[TopProduct]:

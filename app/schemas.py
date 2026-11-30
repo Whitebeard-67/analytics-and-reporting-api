@@ -140,6 +140,64 @@ class RepeatCustomerResponse(BaseModel):
         return f"{value:.2f}"
 
 
+class OrderSummaryResponse(BaseModel):
+    """Average order value over merchandise value, all order statuses.
+
+    `orders_with_items` is `COUNT(DISTINCT order_id)` in `order_items`, so an
+    order with several item rows counts once. `order_items_counted` is the raw
+    row count. Only orders represented in `order_items` enter the denominator;
+    orders with no items never do. Freight is excluded. Empty database
+    behaviour: zero counts and `"0.00"` for both averages.
+    """
+
+    orders_with_items: int = Field(
+        examples=[98666],
+        description="Distinct `order_id` values present in `order_items`.",
+    )
+    order_items_counted: int = Field(
+        examples=[112650], description="Total rows in `order_items`."
+    )
+    total_merchandise_revenue: Decimal = Field(
+        examples=["13591643.70"],
+        description="`SUM(order_items.price)`, freight excluded, all statuses.",
+    )
+    average_order_value: Decimal = Field(
+        examples=["137.75"],
+        description="`total_merchandise_revenue / orders_with_items`, two decimals.",
+    )
+    average_items_per_order: Decimal = Field(
+        examples=["1.14"],
+        description="`order_items_counted / orders_with_items`, two decimals.",
+    )
+    definition: str = Field(
+        default=(
+            "All-status merchandise value from order_items: SUM(price) with freight "
+            "excluded. The denominator is orders represented in order_items "
+            "(COUNT(DISTINCT order_id)); an order with multiple item rows counts "
+            "once for average order value. No order-status filter is applied."
+        ),
+        examples=[
+            "All-status merchandise value from order_items: SUM(price) with freight "
+            "excluded. The denominator is orders represented in order_items "
+            "(COUNT(DISTINCT order_id)); an order with multiple item rows counts "
+            "once for average order value. No order-status filter is applied."
+        ],
+    )
+    status_filter: str = Field(
+        default="none",
+        examples=["none"],
+        description="`none` means every order status is counted.",
+    )
+
+    @field_serializer(
+        "total_merchandise_revenue",
+        "average_order_value",
+        "average_items_per_order",
+    )
+    def _serialise_decimals(self, value: Decimal) -> str:
+        return f"{value:.2f}"
+
+
 class TopProductRow(BaseModel):
     """One ranked product in the top-sellers list."""
 
