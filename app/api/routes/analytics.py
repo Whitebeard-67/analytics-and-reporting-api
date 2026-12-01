@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from ...db import get_session
+from ...enums import OrderStatus
 from ...schemas import (
     CategoryRevenueResponse,
     CategoryRevenueRow,
@@ -77,9 +78,18 @@ def get_delivered_revenue(
         "Products without a category appear as one `Uncategorized` group. "
         "Categories without a row in `category_translation` keep their "
         "Portuguese name and report `category_name_english: null`.\n\n"
-        "`limit` returns the top N categories by revenue (default 20, maximum 100)."
+        "Supplying `order_status` joins `orders` and counts only that status; "
+        "omitting it keeps the all-status metric. `limit` (default 20, maximum "
+        "100) and `offset` (default 0) paginate the sorted ranking, and "
+        "`total_results` reports how many categories matched before pagination."
     ),
-    responses={422: {"description": "limit outside 1..100"}},
+    responses={
+        422: {
+            "description": (
+                "limit outside 1..100, offset below 0, or an unknown order_status"
+            )
+        }
+    },
 )
 def get_revenue_by_category(
     limit: int = Query(
@@ -88,9 +98,30 @@ def get_revenue_by_category(
         le=100,
         description="Maximum number of categories to return, largest revenue first.",
     ),
+    offset: int = Query(
+        0,
+        ge=0,
+        description="Number of ranked categories to skip, for pagination.",
+    ),
+    order_status: Optional[OrderStatus] = Query(
+        default=None,
+        description=(
+            "Count only orders in this status. Omit it to keep the all-status "
+            "ranking. Values are the statuses present in the dataset."
+        ),
+    ),
     session: Session = Depends(get_session),
 ) -> CategoryRevenueResponse:
-    rows = AnalyticsService(session).revenue_by_category(limit=limit)
+    status = order_status.value if order_status is not None else None
+    page = AnalyticsService(session).revenue_by_category(
+        limit=limit, offset=offset, order_status=status
+    )
+    definition = "SUM(order_items.price) grouped by products.product_category_name"
+    if status is not None:
+        definition = (
+            "SUM(order_items.price) grouped by products.product_category_name "
+            f"for orders with order_status = '{status}'"
+        )
     return CategoryRevenueResponse(
         categories=[
             CategoryRevenueRow(
@@ -100,8 +131,14 @@ def get_revenue_by_category(
                 total_revenue=row.total,
                 order_items_counted=row.item_count,
             )
-            for row in rows
-        ]
+            for row in page.rows
+        ],
+        limit=limit,
+        offset=offset,
+        total_results=page.total_results,
+        returned_results=len(page.rows),
+        definition=definition,
+        status_filter=status if status is not None else "none",
     )
 
 

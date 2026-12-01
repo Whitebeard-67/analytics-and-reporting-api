@@ -113,6 +113,7 @@ def seed_order_item_rows(
 def seed_product_rows(
     session: Session,
     rows: Sequence[Tuple[str, Optional[str], Optional[str], str]],
+    statuses: Optional[Sequence[str]] = None,
 ) -> None:
     """Insert order items for top-product tests.
 
@@ -121,7 +122,13 @@ def seed_product_rows(
     a product earns several sold units; different keys create different products.
     The first row seen for a key fixes its category. A translation row is created
     on demand when `english` is given.
+
+    `statuses`, when given, sets the `order_status` of each row's order in the
+    same positional order (one order per row), which is what lets a test compare
+    the all-status ranking with a status-filtered one. The default stays
+    `delivered`.
     """
+    statuses = statuses or ["delivered"] * len(rows)
     session.add(Customer(customer_id=CUSTOMER_ID, customer_unique_id="u" * 32))
     session.add(Seller(seller_id=SELLER_ID))
 
@@ -129,6 +136,7 @@ def seed_product_rows(
     translations = set()
 
     for index, (key, category, english, price) in enumerate(rows, start=1):
+        status = statuses[index - 1]
         if key not in products:
             product_id = f"t{len(products) + 1:031d}"
             session.add(
@@ -153,7 +161,7 @@ def seed_product_rows(
             Order(
                 order_id=order_id,
                 customer_id=CUSTOMER_ID,
-                order_status="delivered",
+                order_status=status,
             )
         )
         session.add(

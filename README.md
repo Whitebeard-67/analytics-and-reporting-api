@@ -77,6 +77,51 @@ uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 * Docs: <http://127.0.0.1:8000/docs>
 * OpenAPI JSON: <http://127.0.0.1:8000/openapi.json>
 
+### Request logging
+
+Every request emits exactly one JSON object per line on **stdout**, built with
+the standard library only (`app/request_logging.py`) — no logging dependency and
+no configuration needed:
+
+```json
+{"timestamp":"2026-11-30T14:22:14.598Z","level":"INFO","event":"http_request_completed","request_id":"5dde6f7e-467f-4fe9-880e-508c23bf6014","method":"GET","path":"/api/v1/analytics/revenue","status_code":200,"duration_ms":2.646}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `timestamp` | UTC, ISO-8601 with milliseconds and a `Z` suffix. |
+| `level` | `INFO` for a successful request, `ERROR` for a 5xx or an unhandled error. |
+| `event` | `http_request_completed` for every finished request; `http_request_failed` only when an unhandled exception escaped the app. |
+| `request_id` | The id also returned in the `X-Request-ID` response header. |
+| `method` / `path` | Request method and path. Query strings are not logged. |
+| `status_code` | The status actually sent. |
+| `duration_ms` | Wall-clock handling time, three decimals. |
+| `error_type` | Exception class, on error lines only. |
+
+Request correlation: an incoming `X-Request-ID` of 1–128 characters from
+`A-Z a-z 0-9 . _ : -` is reused and echoed back; anything else (empty, spaces,
+control characters, oversized) is replaced with a UUID4 rather than reflected.
+Every response, including a 500, carries the chosen id in `X-Request-ID`.
+
+What the log never contains: request bodies, query strings, headers (so
+`Authorization` and cookies cannot appear), credentials, database URLs or SQL.
+One line per request, including failures:
+
+* **Database outage** — the failure handler only marks the error class on the
+  request, so the request still produces a single `http_request_completed` line
+  at `ERROR`, `status_code: 503` and `error_type: "OperationalError"`; the
+  client gets the unchanged generic `503 {"detail": "database unavailable"}`.
+  `/health` behaves the same way.
+* **Unhandled error** — a single `http_request_failed` line at `ERROR` with
+  `error_type` and the server-side traceback in an `exception` field; the client
+  gets `500 {"detail": "internal server error"}` and nothing about the
+  internals. An application bug re-raised by the outage handler lands here, so
+  it is never mistaken for a 503.
+
+The lines share stdout with uvicorn's own output, so locally they interleave;
+`... | grep '"event"'` or `| jq -c` isolates them. Because the logger does not
+propagate, uvicorn's `--log-config` cannot suppress or duplicate them.
+
 ## 5. Endpoints
 
 ### `GET /health`
@@ -226,6 +271,8 @@ the original Portuguese `products.product_category_name`.
 | Query parameter | Required | Meaning |
 | --- | --- | --- |
 | `limit` | no | Number of categories to return, 1–100, default **20**. Applied *after* sorting, so it is the top N by revenue. Anything outside 1–100 is a **422**. |
+| `offset` | no | Number of ranked categories to skip, default **0**, minimum **0**. Negative values are a **422**. Pages are cut from one stable ordering, so they never overlap. |
+| `order_status` | no | One of `approved`, `canceled`, `created`, `delivered`, `invoiced`, `processing`, `shipped`, `unavailable`. Restricts the ranking to orders in that status; anything else is a **422**. Omitted means all statuses. |
 
 ```json
 {
@@ -247,7 +294,11 @@ the original Portuguese `products.product_category_name`.
   ],
   "currency": "BRL",
   "definition": "SUM(order_items.price) grouped by products.product_category_name",
-  "status_filter": "none"
+  "status_filter": "none",
+  "limit": 20,
+  "offset": 0,
+  "total_results": 74,
+  "returned_results": 20
 }
 ```
 
@@ -257,7 +308,19 @@ exactly `13591643.70` over `112650` items — the same figures as
 `GET /api/v1/analytics/revenue`. That equality is the point: this endpoint is a
 re-grouping of the all-status total, not a new or narrower metric. Because
 `limit` defaults to 20, summing the default response does **not** reach the
-total; that is expected, not a bug.
+total; that is expected, not a bug. `total_results` always reports the number of
+matching groups before pagination, so a client can page without guessing.
+
+Paging and filtering:
+
+```bash
+curl -s "http://127.0.0.1:8000/api/v1/analytics/revenue/categories?limit=10&offset=10"
+curl -s "http://127.0.0.1:8000/api/v1/analytics/revenue/categories?order_status=delivered&limit=10"
+```
+
+The second call ranks only delivered orders, which is a different metric from
+the all-status default (its rows sum to the delivered-revenue figure, not
+`13591643.70`) and says so with `"status_filter": "delivered"`.
 
 The same query in SQL:
 
@@ -569,6 +632,8 @@ total. Sorted by `units_sold` descending, then `total_revenue` descending, then
 | Query param | Default | Range |
 |---|---|---|
 | `limit` | `20` | `1`–`100` (outside → `422`) |
+| `offset` | `0` | `0`+ (negative → `422`) |
+| `order_status` | *(none)* | `approved`, `canceled`, `created`, `delivered`, `invoiced`, `processing`, `shipped`, `unavailable` (anything else → `422`) |
 
 ```json
 {
@@ -584,9 +649,28 @@ total. Sorted by `units_sold` descending, then `total_revenue` descending, then
      "units_sold": 484, "total_revenue": "26577.22", "average_unit_price": "54.91"}
   ],
   "definition": "Each order_items row is one sold item; freight is excluded and every order status is counted, so revenue matches the all-status total. Sorted by units_sold descending, then total_revenue descending, then product_id ascending.",
-  "status_filter": "none"
+  "status_filter": "none",
+  "limit": 20,
+  "offset": 0,
+  "total_results": 32951,
+  "returned_results": 20
 }
 ```
+
+Pagination and filtering:
+
+```bash
+curl -s "http://127.0.0.1:8000/api/v1/analytics/products/top?limit=10&offset=10"
+curl -s "http://127.0.0.1:8000/api/v1/analytics/products/top?order_status=delivered&limit=10"
+```
+
+`total_results` counts matching products before `limit`/`offset` — `32951` for
+the all-status ranking, fewer when a status is selected. `returned_results` is
+the number in this response. Pagination is applied after the full ordering, so
+page *n+1* continues exactly where page *n* stopped; `product_id` is unique, so
+pages cannot overlap or skip a row. With `order_status` the query joins `orders`
+and the `definition`/`status_filter` fields state that only that status counted.
+The default (no `order_status`) is unchanged: no join, all statuses.
 
 SQL cross-check:
 
@@ -696,11 +780,15 @@ curl -s http://127.0.0.1:8000/api/v1/analytics/revenue/delivered
 curl -s http://127.0.0.1:8000/api/v1/analytics/revenue/monthly
 curl -s "http://127.0.0.1:8000/api/v1/analytics/revenue/monthly?start_date=2018-01-01&end_date=2018-04-01"
 curl -s "http://127.0.0.1:8000/api/v1/analytics/revenue/categories?limit=100"
+curl -s "http://127.0.0.1:8000/api/v1/analytics/revenue/categories?limit=2&offset=2"
+curl -s "http://127.0.0.1:8000/api/v1/analytics/revenue/categories?order_status=delivered&limit=5"
 curl -s http://127.0.0.1:8000/api/v1/analytics/customers/repeat
 curl -s http://127.0.0.1:8000/api/v1/analytics/reviews/distribution
 curl -s http://127.0.0.1:8000/api/v1/analytics/payments/methods
 curl -s http://127.0.0.1:8000/api/v1/analytics/delivery/summary
 curl -s "http://127.0.0.1:8000/api/v1/analytics/products/top?limit=20"
+curl -s "http://127.0.0.1:8000/api/v1/analytics/products/top?limit=20&offset=20"
+curl -s "http://127.0.0.1:8000/api/v1/analytics/products/top?order_status=delivered&limit=20"
 curl -s http://127.0.0.1:8000/api/v1/analytics/orders/summary
 ```
 
@@ -746,7 +834,9 @@ app/
   api/routes/delivery.py    GET /api/v1/analytics/delivery/summary
   api/routes/products.py    GET /api/v1/analytics/products/top
   api/routes/orders.py      GET /api/v1/analytics/orders/summary
+  enums.py                  validated order-status values (shared by route + SQL)
   errors.py                 outage vs. bug classification for SQLAlchemy errors
+  request_logging.py        JSON request log, request ids, generic 500s
   main.py                   FastAPI app
 ingestion/                  CSV -> MySQL loader (unchanged by the API work)
 sql/schema.sql              authoritative DDL

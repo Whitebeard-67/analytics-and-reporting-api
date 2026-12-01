@@ -109,6 +109,19 @@ class TopProduct:
 
 
 @dataclass(frozen=True)
+class TopProductsPage:
+    """One page of the product ranking, plus the size of the whole ranking.
+
+    `total_results` is the number of matching product groups **before** `limit`
+    and `offset`, so a caller can compute the page count without a second
+    endpoint.
+    """
+
+    rows: List[TopProduct]
+    total_results: int
+
+
+@dataclass(frozen=True)
 class DeliverySummary:
     delivered_orders: int
     orders_with_delivery_duration: int
@@ -195,6 +208,14 @@ class CategoryRevenue:
         if self.category_name is not None:
             return self.category_name
         return UNCATEGORIZED_LABEL
+
+
+@dataclass(frozen=True)
+class CategoryRevenuePage:
+    """One page of the category ranking, plus the number of matching groups."""
+
+    rows: List[CategoryRevenue]
+    total_results: int
 
 
 def total_revenue(session: Session) -> RevenueTotals:
@@ -336,7 +357,59 @@ def order_summary(session: Session) -> OrderSummary:
     )
 
 
-def top_products(session: Session, limit: int = 20) -> List[TopProduct]:
+def _product_ranking(order_status: Optional[str]):
+    """Build the grouped product ranking, optionally restricted to one status.
+
+    Shared by `top_products` (the page) and `count_top_products` (the total), so
+    the two cannot drift apart and disagree about which groups match.
+
+    `orders` is joined **only** when a status was requested. That keeps the
+    default all-status query exactly as it was: no join, no filter, and the
+    same rows that reconcile with the all-status `/revenue` total.
+    """
+    units = func.count()
+    revenue = func.coalesce(func.sum(OrderItem.price), 0)
+
+    statement = (
+        select(
+            OrderItem.product_id,
+            Product.product_category_name,
+            CategoryTranslation.product_category_name_english,
+            units.label("units_sold"),
+            revenue.label("total_revenue"),
+        )
+        .select_from(OrderItem)
+        .join(Product, Product.product_id == OrderItem.product_id)
+        .outerjoin(
+            CategoryTranslation,
+            CategoryTranslation.product_category_name
+            == Product.product_category_name,
+        )
+    )
+    if order_status is not None:
+        # A status is a property of the order, so filtering requires the join.
+        # `order_status` arrives from a validated enum, never raw user text.
+        statement = statement.join(
+            Order, Order.order_id == OrderItem.order_id
+        ).where(Order.order_status == order_status)
+
+    return (
+        statement.group_by(
+            OrderItem.product_id,
+            Product.product_category_name,
+            CategoryTranslation.product_category_name_english,
+        ),
+        units,
+        revenue,
+    )
+
+
+def top_products(
+    session: Session,
+    limit: int = 20,
+    offset: int = 0,
+    order_status: Optional[str] = None,
+) -> List[TopProduct]:
     """Best-selling products by units, with merchandise revenue per product.
 
     Each `order_items` row is one sold item (the table's key is
@@ -361,37 +434,27 @@ def top_products(session: Session, limit: int = 20) -> List[TopProduct]:
 
     Sort order is `units_sold DESC, total_revenue DESC, product_id ASC`: the
     revenue break separates products with equal volume, and the id break makes
-    the result deterministic when both are equal. `limit` is applied after
-    ordering, so it is the top N, not a sample.
+    the result deterministic when both are equal. Ordering is applied before
+    `limit`/`offset`, so pagination walks one stable ranking: every product has
+    a unique id, so no row can appear on two pages or be skipped between them.
+
+    `order_status` is optional. `None` keeps the historical all-status query
+    (and `orders` is not joined at all); a status restricts the ranking to
+    orders in that state, which is a delivered-only view when it is
+    `"delivered"`. `total_results` is deliberately *not* computed here — see
+    `count_top_products`.
 
     The average unit price is computed in Python from the exact summed decimal
     so it rounds half-up identically on MySQL and SQLite.
     """
-    units = func.count()
-    revenue = func.coalesce(func.sum(OrderItem.price), 0)
+    grouped, units, revenue = _product_ranking(order_status)
 
     statement = (
-        select(
-            OrderItem.product_id,
-            Product.product_category_name,
-            CategoryTranslation.product_category_name_english,
-            units.label("units_sold"),
-            revenue.label("total_revenue"),
+        grouped.order_by(
+            units.desc(), revenue.desc(), OrderItem.product_id.asc()
         )
-        .select_from(OrderItem)
-        .join(Product, Product.product_id == OrderItem.product_id)
-        .outerjoin(
-            CategoryTranslation,
-            CategoryTranslation.product_category_name
-            == Product.product_category_name,
-        )
-        .group_by(
-            OrderItem.product_id,
-            Product.product_category_name,
-            CategoryTranslation.product_category_name_english,
-        )
-        .order_by(units.desc(), revenue.desc(), OrderItem.product_id.asc())
         .limit(limit)
+        .offset(offset)
     )
 
     return [
@@ -406,6 +469,20 @@ def top_products(session: Session, limit: int = 20) -> List[TopProduct]:
         )
         for row in session.execute(statement).all()
     ]
+
+
+def count_top_products(
+    session: Session, order_status: Optional[str] = None
+) -> int:
+    """Number of product groups in the ranking, before pagination.
+
+    Wraps the same grouped query `top_products` pages over in a `COUNT(*)`, so
+    `total_results` answers "how many rows match this filter" rather than "how
+    many rows did you return".
+    """
+    grouped, _, _ = _product_ranking(order_status)
+    statement = select(func.count()).select_from(grouped.subquery())
+    return int(session.execute(statement).scalar_one())
 
 
 def delivery_summary(session: Session) -> DeliverySummary:
@@ -755,7 +832,51 @@ def repeat_customer_summary(session: Session) -> RepeatCustomerSummary:
     )
 
 
-def revenue_by_category(session: Session, limit: int = 20) -> List[CategoryRevenue]:
+def _category_ranking(order_status: Optional[str]):
+    """Build the grouped category revenue ranking, optionally filtered by status.
+
+    Shared by the page and the count query for the same reason as the product
+    ranking: one definition of which categories match. `orders` is joined only
+    when a status is requested, so the historical all-status query keeps its
+    exact shape and still adds up to `/revenue`.
+    """
+    revenue = func.coalesce(func.sum(OrderItem.price), 0)
+
+    statement = (
+        select(
+            Product.product_category_name,
+            CategoryTranslation.product_category_name_english,
+            revenue.label("total_revenue"),
+            func.count(OrderItem.order_id).label("item_count"),
+        )
+        .select_from(OrderItem)
+        .join(Product, Product.product_id == OrderItem.product_id)
+        .outerjoin(
+            CategoryTranslation,
+            CategoryTranslation.product_category_name
+            == Product.product_category_name,
+        )
+    )
+    if order_status is not None:
+        statement = statement.join(
+            Order, Order.order_id == OrderItem.order_id
+        ).where(Order.order_status == order_status)
+
+    return (
+        statement.group_by(
+            Product.product_category_name,
+            CategoryTranslation.product_category_name_english,
+        ),
+        revenue,
+    )
+
+
+def revenue_by_category(
+    session: Session,
+    limit: int = 20,
+    offset: int = 0,
+    order_status: Optional[str] = None,
+) -> List[CategoryRevenue]:
     """Return `SUM(order_items.price)` per product category, largest first.
 
     The grouping key is `products.product_category_name` — the **Portuguese**
@@ -785,30 +906,20 @@ def revenue_by_category(session: Session, limit: int = 20) -> List[CategoryReven
 
     `limit` is applied after ordering, so it is "the top N categories", not an
     arbitrary sample. Ties in revenue break on the Portuguese name ascending, so
-    the same data always returns the same rows in the same order.
+    the same data always returns the same rows in the same order. `offset`
+    continues that same ordering on the next page, and the Portuguese name is a
+    unique grouping key, so pages cannot overlap.
+
+    `order_status` is optional: `None` keeps the all-status metric unchanged,
+    while a status joins `orders` and restricts the ranking to that status. The
+    matching-group count is reported separately by `count_categories`.
     """
-    revenue = func.coalesce(func.sum(OrderItem.price), 0)
+    grouped, revenue = _category_ranking(order_status)
 
     statement = (
-        select(
-            Product.product_category_name,
-            CategoryTranslation.product_category_name_english,
-            revenue.label("total_revenue"),
-            func.count(OrderItem.order_id),
-        )
-        .select_from(OrderItem)
-        .join(Product, Product.product_id == OrderItem.product_id)
-        .outerjoin(
-            CategoryTranslation,
-            CategoryTranslation.product_category_name
-            == Product.product_category_name,
-        )
-        .group_by(
-            Product.product_category_name,
-            CategoryTranslation.product_category_name_english,
-        )
-        .order_by(revenue.desc(), Product.product_category_name.asc())
+        grouped.order_by(revenue.desc(), Product.product_category_name.asc())
         .limit(limit)
+        .offset(offset)
     )
 
     rows = session.execute(statement).all()
@@ -821,6 +932,15 @@ def revenue_by_category(session: Session, limit: int = 20) -> List[CategoryReven
         )
         for category_name, category_name_english, total, item_count in rows
     ]
+
+
+def count_categories(
+    session: Session, order_status: Optional[str] = None
+) -> int:
+    """Number of category groups matching the filter, before pagination."""
+    grouped, _ = _category_ranking(order_status)
+    statement = select(func.count()).select_from(grouped.subquery())
+    return int(session.execute(statement).scalar_one())
 
 
 def monthly_revenue(

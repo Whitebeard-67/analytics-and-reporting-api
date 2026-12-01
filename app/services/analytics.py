@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from ..repositories import analytics as analytics_queries
 from ..repositories.analytics import (
     CategoryRevenue,
+    CategoryRevenuePage,
     DeliverySummary,
     MonthlyRevenue,
     OrderSummary,
@@ -24,6 +25,7 @@ from ..repositories.analytics import (
     ReviewDistribution,
     RevenueTotals,
     TopProduct,
+    TopProductsPage,
 )
 
 
@@ -52,13 +54,29 @@ class AnalyticsService:
         """
         return analytics_queries.order_summary(self._session)
 
-    def top_products(self, limit: int = 20) -> List[TopProduct]:
+    def top_products(
+        self,
+        limit: int = 20,
+        offset: int = 0,
+        order_status: Optional[str] = None,
+    ) -> TopProductsPage:
         """Best-selling products by units sold, with merchandise revenue.
 
         Each `order_items` row is one item, freight is excluded, and every order
-        status is counted, so revenue reconciles with `/revenue`.
+        status is counted by default, so revenue reconciles with `/revenue`. A
+        supplied `order_status` narrows the ranking to that status instead.
+        `total_results` counts matching products before `limit`/`offset`.
         """
-        return analytics_queries.top_products(self._session, limit=limit)
+        rows = analytics_queries.top_products(
+            self._session,
+            limit=limit,
+            offset=offset,
+            order_status=order_status,
+        )
+        total_results = analytics_queries.count_top_products(
+            self._session, order_status=order_status
+        )
+        return TopProductsPage(rows=rows, total_results=total_results)
 
     def delivery_summary(self) -> DeliverySummary:
         """Delivery performance for delivered orders: durations and lateness.
@@ -93,14 +111,30 @@ class AnalyticsService:
         """
         return analytics_queries.repeat_customer_summary(self._session)
 
-    def revenue_by_category(self, limit: int = 20) -> List[CategoryRevenue]:
-        """Merchandise revenue per product category, all order statuses included.
+    def revenue_by_category(
+        self,
+        limit: int = 20,
+        offset: int = 0,
+        order_status: Optional[str] = None,
+    ) -> CategoryRevenuePage:
+        """Merchandise revenue per product category, all order statuses by default.
 
         Same money definition as `total_revenue` (`SUM(order_items.price)`,
-        freight excluded), split by the original Portuguese category name. The
-        rows are ordered by revenue descending; `limit` keeps only the top N.
+        freight excluded), split by the original Portuguese category name. Rows
+        are ordered by revenue descending; `limit`/`offset` page that ordering
+        and `total_results` reports the number of matching categories before
+        pagination.
         """
-        return analytics_queries.revenue_by_category(self._session, limit=limit)
+        rows = analytics_queries.revenue_by_category(
+            self._session,
+            limit=limit,
+            offset=offset,
+            order_status=order_status,
+        )
+        total_results = analytics_queries.count_categories(
+            self._session, order_status=order_status
+        )
+        return CategoryRevenuePage(rows=rows, total_results=total_results)
 
     def monthly_revenue(
         self,

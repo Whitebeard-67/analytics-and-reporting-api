@@ -22,6 +22,7 @@ from .api.routes import (
     reviews,
 )
 from .errors import is_database_unavailable
+from .request_logging import RequestLoggingMiddleware
 
 DESCRIPTION = """
 Read-only analytics over the Olist Brazilian e-commerce dataset.
@@ -35,6 +36,10 @@ app = FastAPI(
     version="0.1.0",
     description=DESCRIPTION,
 )
+
+# Outermost user middleware: every response, including the 503 below and a
+# generic 500 for an unhandled error, gets a request id and one JSON log line.
+app.add_middleware(RequestLoggingMiddleware)
 
 
 @app.exception_handler(SQLAlchemyError)
@@ -59,6 +64,11 @@ included.
 """
     if not is_database_unavailable(exc):
         raise exc
+    # Do not log here: the request middleware emits exactly one completion
+    # record per request. Mark the error class so that record is ERROR with
+    # `error_type` and `status_code: 503`; the client still gets the same
+    # generic body.
+    request.state.error_type = type(exc).__name__
     return JSONResponse(status_code=503, content={"detail": "database unavailable"})
 
 

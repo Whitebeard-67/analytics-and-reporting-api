@@ -14,6 +14,8 @@ from app.repositories.analytics import (
     UNCATEGORIZED_LABEL,
     delivered_revenue,
     delivery_summary,
+    count_categories,
+    count_top_products,
     monthly_revenue,
     order_summary,
     payment_methods,
@@ -973,3 +975,96 @@ def test_monthly_revenue_keeps_exact_decimals(session: Session) -> None:
 
     assert isinstance(rows[0].total, Decimal)
     assert rows[0].total == Decimal("0.30")
+
+
+def _seed_ranked_products(session: Session) -> None:
+    """Five products with distinct unit counts, so ranking is unambiguous."""
+    seed_product_rows(
+        session,
+        [("p1", None, None, "1.00")]
+        + [("p2", None, None, "1.00")] * 2
+        + [("p3", None, None, "1.00")] * 3
+        + [("p4", None, None, "1.00")] * 4
+        + [("p5", None, None, "1.00")] * 5,
+    )
+
+
+def test_top_products_offset_walks_the_same_ranking(session: Session) -> None:
+    _seed_ranked_products(session)
+
+    full = [p.product_id for p in top_products(session, limit=100)]
+    paged = []
+    for offset in range(5):
+        paged.extend(
+            p.product_id for p in top_products(session, limit=1, offset=offset)
+        )
+
+    assert len(full) == 5
+    assert paged == full
+    assert [p.units_sold for p in top_products(session, limit=2, offset=2)] == [3, 2]
+
+
+def test_count_top_products_reports_groups_before_pagination(session: Session) -> None:
+    _seed_ranked_products(session)
+
+    assert count_top_products(session) == 5
+    assert len(top_products(session, limit=2, offset=4)) == 1
+
+
+def test_top_products_filters_by_order_status(session: Session) -> None:
+    seed_product_rows(
+        session,
+        [
+            ("p1", "beleza_saude", "health_beauty", "10.00"),
+            ("p1", "beleza_saude", "health_beauty", "15.00"),
+            ("p1", "beleza_saude", "health_beauty", "100.00"),
+            ("p2", None, None, "50.00"),
+            ("p2", None, None, "5.00"),
+        ],
+        statuses=["delivered", "delivered", "canceled", "canceled", "delivered"],
+    )
+
+    all_status = top_products(session)
+    delivered = top_products(session, order_status="delivered")
+    canceled = top_products(session, order_status="canceled")
+
+    assert [(p.product_id, p.units_sold, p.total_revenue) for p in all_status] == [
+        ("t0000000000000000000000000000001", 3, Decimal("125.00")),
+        ("t0000000000000000000000000000002", 2, Decimal("55.00")),
+    ]
+    assert [(p.product_id, p.units_sold, p.total_revenue) for p in delivered] == [
+        ("t0000000000000000000000000000001", 2, Decimal("25.00")),
+        ("t0000000000000000000000000000002", 1, Decimal("5.00")),
+    ]
+    assert [(p.product_id, p.units_sold, p.total_revenue) for p in canceled] == [
+        ("t0000000000000000000000000000001", 1, Decimal("100.00")),
+        ("t0000000000000000000000000000002", 1, Decimal("50.00")),
+    ]
+    assert count_top_products(session, order_status="delivered") == 2
+    assert count_top_products(session, order_status="unavailable") == 0
+    assert top_products(session, order_status="unavailable") == []
+
+
+def test_category_revenue_offset_and_filter(session: Session) -> None:
+    seed_category_rows(
+        session,
+        [
+            ("4.00", "a", "A", "delivered"),
+            ("3.00", "b", "B", "delivered"),
+            ("2.00", "c", "C", "canceled"),
+            ("1.00", "d", "D", "canceled"),
+        ],
+    )
+
+    all_rows = revenue_by_category(session, limit=100)
+    middle = revenue_by_category(session, limit=1, offset=1)
+    delivered = revenue_by_category(session, limit=100, order_status="delivered")
+    canceled = revenue_by_category(session, limit=1, order_status="canceled")
+
+    assert [row.category_name for row in all_rows] == ["a", "b", "c", "d"]
+    assert [row.category_name for row in middle] == ["b"]
+    assert count_categories(session) == 4
+    assert [row.category_name for row in delivered] == ["a", "b"]
+    assert count_categories(session, order_status="delivered") == 2
+    assert [row.category_name for row in canceled] == ["c"]
+    assert count_categories(session, order_status="shipped") == 0

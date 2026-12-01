@@ -261,7 +261,26 @@ class TopProductsResponse(BaseModel):
     status_filter: str = Field(
         default="none",
         examples=["none"],
-        description="`none` means every order status is counted.",
+        description=(
+            "`none` means every order status is counted; otherwise the single "
+            "`order_status` the ranking was filtered to."
+        ),
+    )
+    limit: int = Field(
+        ge=1,
+        le=100,
+        examples=[20],
+        description="Maximum number of products returned in this page.",
+    )
+    offset: int = Field(
+        ge=0, examples=[0], description="Number of ranked products skipped."
+    )
+    total_results: int = Field(
+        examples=[32951],
+        description="Matching products before `limit` and `offset`.",
+    )
+    returned_results: int = Field(
+        examples=[20], description="Products included in this response."
     )
 
 
@@ -551,8 +570,25 @@ class CategoryRevenueResponse(BaseModel):
         examples=["none"],
         description=(
             "`none` means every order status is counted: all-status merchandise "
-            "revenue, not delivered-only revenue."
+            "revenue, not delivered-only revenue. Otherwise the single "
+            "`order_status` the ranking was filtered to."
         ),
+    )
+    limit: int = Field(
+        ge=1,
+        le=100,
+        examples=[20],
+        description="Maximum number of categories returned in this page.",
+    )
+    offset: int = Field(
+        ge=0, examples=[0], description="Number of ranked categories skipped."
+    )
+    total_results: int = Field(
+        examples=[74],
+        description="Matching category groups before `limit` and `offset`.",
+    )
+    returned_results: int = Field(
+        examples=[20], description="Categories included in this response."
     )
 
 

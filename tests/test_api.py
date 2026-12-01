@@ -446,6 +446,10 @@ def test_top_products_endpoint_returns_documented_payload(
         ],
         "definition": PRODUCTS_DEFINITION,
         "status_filter": "none",
+        "limit": 20,
+        "offset": 0,
+        "total_results": 2,
+        "returned_results": 2,
     }
 
 
@@ -483,6 +487,10 @@ def test_top_products_endpoint_on_empty_dataset(client: TestClient) -> None:
         "products": [],
         "definition": PRODUCTS_DEFINITION,
         "status_filter": "none",
+        "limit": 20,
+        "offset": 0,
+        "total_results": 0,
+        "returned_results": 0,
     }
 
 
@@ -953,3 +961,160 @@ def test_query_bug_is_a_500_not_a_database_outage() -> None:
     assert response.status_code == 500
     assert "database unavailable" not in response.text
     assert "SELECT broken" not in response.text
+
+
+def _seed_five_ranked_products(session: Session) -> None:
+    seed_product_rows(
+        session,
+        [("p1", None, None, "1.00")]
+        + [("p2", None, None, "1.00")] * 2
+        + [("p3", None, None, "1.00")] * 3
+        + [("p4", None, None, "1.00")] * 4
+        + [("p5", None, None, "1.00")] * 5,
+    )
+
+
+def test_top_products_pagination_is_backward_compatible(
+    client: TestClient, session: Session
+) -> None:
+    _seed_five_ranked_products(session)
+
+    body = client.get("/api/v1/analytics/products/top").json()
+
+    assert body["limit"] == 20
+    assert body["offset"] == 0
+    assert body["total_results"] == 5
+    assert body["returned_results"] == 5
+    assert body["status_filter"] == "none"
+    assert body["definition"] == PRODUCTS_DEFINITION
+
+
+def test_top_products_offset_pages_are_stable(
+    client: TestClient, session: Session
+) -> None:
+    _seed_five_ranked_products(session)
+
+    full = client.get("/api/v1/analytics/products/top?limit=100").json()["products"]
+    paged = []
+    for offset in range(5):
+        body = client.get(
+            "/api/v1/analytics/products/top", params={"limit": 1, "offset": offset}
+        ).json()
+        assert body["returned_results"] == 1
+        assert body["total_results"] == 5
+        paged.extend(body["products"])
+
+    assert [row["product_id"] for row in paged] == [
+        row["product_id"] for row in full
+    ]
+    assert [row["units_sold"] for row in full] == [5, 4, 3, 2, 1]
+
+
+def test_top_products_rejects_out_of_range_pagination(client: TestClient) -> None:
+    for params in ({"limit": 0}, {"limit": 101}, {"offset": -1}):
+        assert (
+            client.get("/api/v1/analytics/products/top", params=params).status_code
+            == 422
+        )
+
+
+def test_top_products_filters_by_status(client: TestClient, session: Session) -> None:
+    seed_product_rows(
+        session,
+        [
+            ("p1", "beleza_saude", "health_beauty", "10.00"),
+            ("p1", "beleza_saude", "health_beauty", "15.00"),
+            ("p1", "beleza_saude", "health_beauty", "100.00"),
+            ("p2", None, None, "50.00"),
+            ("p2", None, None, "5.00"),
+        ],
+        statuses=["delivered", "delivered", "canceled", "canceled", "delivered"],
+    )
+
+    all_status = client.get("/api/v1/analytics/products/top").json()
+    delivered = client.get(
+        "/api/v1/analytics/products/top", params={"order_status": "delivered"}
+    ).json()
+
+    assert all_status["total_results"] == 2
+    assert all_status["status_filter"] == "none"
+    assert all_status["products"][0]["units_sold"] == 3
+    assert delivered["status_filter"] == "delivered"
+    assert delivered["total_results"] == 2
+    assert delivered["returned_results"] == 2
+    assert delivered["products"][0]["units_sold"] == 2
+    assert delivered["products"][0]["total_revenue"] == "25.00"
+    assert delivered["products"][1]["units_sold"] == 1
+    assert "order_status = 'delivered'" in delivered["definition"]
+    assert client.get("/api/v1/analytics/revenue").json()["total_revenue"] == (
+        "180.00"
+    )
+
+
+def test_top_products_rejects_unknown_status(client: TestClient) -> None:
+    response = client.get(
+        "/api/v1/analytics/products/top", params={"order_status": "refunded"}
+    )
+
+    assert response.status_code == 422
+
+
+def test_category_pagination_and_status_filter(
+    client: TestClient, session: Session
+) -> None:
+    seed_category_rows(
+        session,
+        [
+            ("4.00", "a", "A", "delivered"),
+            ("3.00", "b", "B", "delivered"),
+            ("2.00", "c", "C", "canceled"),
+            ("1.00", "d", "D", "canceled"),
+        ],
+    )
+
+    first = client.get("/api/v1/analytics/revenue/categories").json()
+    second = client.get(
+        "/api/v1/analytics/revenue/categories", params={"limit": 1, "offset": 1}
+    ).json()
+    delivered = client.get(
+        "/api/v1/analytics/revenue/categories",
+        params={"order_status": "delivered", "limit": 100},
+    ).json()
+
+    assert first["limit"] == 20
+    assert first["offset"] == 0
+    assert first["total_results"] == 4
+    assert first["returned_results"] == 4
+    assert [row["category_name"] for row in first["categories"]] == [
+        "a",
+        "b",
+        "c",
+        "d",
+    ]
+    assert second["returned_results"] == 1
+    assert second["total_results"] == 4
+    assert [row["category_name"] for row in second["categories"]] == ["b"]
+    assert delivered["status_filter"] == "delivered"
+    assert delivered["total_results"] == 2
+    assert [row["category_name"] for row in delivered["categories"]] == ["a", "b"]
+    assert "order_status = 'delivered'" in delivered["definition"]
+    assert client.get("/api/v1/analytics/revenue").json()["total_revenue"] == (
+        "10.00"
+    )
+
+
+def test_category_rejects_invalid_pagination_and_status(client: TestClient) -> None:
+    for params in ({"limit": 0}, {"limit": 101}, {"offset": -1}):
+        assert (
+            client.get(
+                "/api/v1/analytics/revenue/categories", params=params
+            ).status_code
+            == 422
+        )
+    assert (
+        client.get(
+            "/api/v1/analytics/revenue/categories",
+            params={"order_status": "refunded"},
+        ).status_code
+        == 422
+    )
